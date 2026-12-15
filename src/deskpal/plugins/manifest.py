@@ -31,7 +31,7 @@ class PluginManifest:
 
 
 GENERAL = PluginManifest("general", "基础工具", "读取当前时间和回显文本")
-FILES = PluginManifest("workspace", "工作区文件", "在工作区内读取、查找和操作文件")
+FILES = PluginManifest("workspace", "工作区文件", "在工作区内读取、查找和操作文件", storage=True)
 SCREEN = PluginManifest("screen", "屏幕截图", "经授权将截图保存到工作区")
 AGENT = PluginManifest("agent", "助手管理", "管理当前档案中的任务、通知、主动关注、记忆和角色")
 SCHEDULE = PluginManifest(

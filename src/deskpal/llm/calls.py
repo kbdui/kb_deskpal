@@ -8,7 +8,7 @@ from typing import TypeVar, cast
 from uuid import uuid4
 from time import monotonic
 
-from deskpal.tools.models import ToolSpec
+from deskpal.tools.models import ToolResult, ToolSpec
 
 from .errors import LLMError
 from .models import ChatMessage, LLMResponse
@@ -44,10 +44,11 @@ class ModelCallGateway:
         self._attempts: dict[tuple[str, str], str] = {}
         self._outcomes: dict[str, str] = {}
 
-    def bind(self, task_id: str, purpose: str, guard: Callable[[], None]) -> LLMProvider:
+    def bind(self, task_id: str, purpose: str, guard: Callable[[], None], *,
+             record_web_search: Callable[[ToolResult], None] | None = None) -> LLMProvider:
         if not task_id or purpose not in _PURPOSES:
             raise ValueError("A model client requires an explicit task and known purpose")
-        return _BoundProvider(self, task_id, purpose, guard)
+        return _BoundProvider(self, task_id, purpose, guard, record_web_search)
 
     def _reserve_attempt(self, task_id: str, purpose: str) -> str:
         if self._reserve is not None:
@@ -83,8 +84,11 @@ class ModelCallGateway:
             result = operation()
             guard()
         except BaseException as error:
-            self.annotate(task_id, purpose, {**failure(error), 'request_bytes': request_bytes,
-                'elapsed_ms': int((monotonic() - started) * 1000)})
+            details: dict[str, object] = {**failure(error), 'request_bytes': request_bytes,
+                'elapsed_ms': int((monotonic() - started) * 1000)}
+            if purpose == 'planning' and isinstance(error, LLMError):
+                details.update(planning_outcome='provider_failure', processing_stage='model')
+            self.annotate(task_id, purpose, details)
             try:
                 self._finish_attempt(call_id, "unknown")
             except Exception:
@@ -93,7 +97,7 @@ class ModelCallGateway:
                 pass
             raise
         self._finish_attempt(call_id, "finished")
-        details: dict[str, object] = dict(error_code='ok', request_bytes=request_bytes,
+        details = dict(error_code='ok', request_bytes=request_bytes,
             elapsed_ms=int((monotonic() - started) * 1000))
         if isinstance(result, LLMResponse):
             details.update(response_bytes=len(result.content.encode('utf-8')), request_id=result.request_id)
@@ -117,11 +121,12 @@ class ModelCallGateway:
 
 class _BoundProvider:
     def __init__(self, gateway: ModelCallGateway, task_id: str, purpose: str,
-                 guard: Callable[[], None]) -> None:
+                 guard: Callable[[], None], record_web_search: Callable[[ToolResult], None] | None) -> None:
         self._gateway = gateway
         self._task_id = task_id
         self._purpose = purpose
         self._guard = guard
+        self._record_web_search = record_web_search
 
     def annotate(self, values: dict[str, object]) -> None:
         """业务解析结果归到这次任务、用途的实际调用；网关仍负责脱敏。"""
@@ -141,7 +146,20 @@ class _BoundProvider:
     def chat(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec] = ()) -> LLMResponse:
         return self._chat(messages, tools=tools, json_output=False)
 
-    def _chat(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec], json_output: bool) -> LLMResponse:
+    @property
+    def supports_web_search(self) -> bool:
+        provider = self._gateway._providers.get(self._purpose, self._gateway._provider)
+        return (self._purpose == 'planning' and self._record_web_search is not None
+                and getattr(provider, 'supports_web_search', False) is True
+                and callable(getattr(provider, 'chat_with_web_search', None)))
+
+    def chat_with_web_search(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec] = ()) -> LLMResponse:
+        if not self.supports_web_search:
+            raise LLMError("Web search is unavailable for this model purpose")
+        return self._chat(messages, tools=tools, json_output=False, web_search=True)
+
+    def _chat(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec], json_output: bool,
+              web_search: bool = False) -> LLMResponse:
         if self._purpose != "planning" and (tools or any(message.tool_calls or message.role == "tool" for message in messages)):
             raise LLMError("This model purpose cannot use tools")
         allowed_tools = tools if self._purpose == "planning" else ()
@@ -160,6 +178,11 @@ class _BoundProvider:
                 if self._purpose != "expression" or getattr(provider, "supports_json_output", False) is not True or not callable(method):
                     raise LLMError("Native JSON output is not enabled for this model purpose")
                 response = cast(Callable[[Sequence[ChatMessage]], object], method)(messages)
+            elif web_search:
+                search = getattr(provider, 'chat_with_web_search', None)
+                if not callable(search):
+                    raise LLMError("Web search is unavailable for this model purpose")
+                response = search(messages, tools=allowed_tools)
             else:
                 response = provider.chat(messages, tools=allowed_tools)
             if not isinstance(response, LLMResponse):
@@ -167,6 +190,8 @@ class _BoundProvider:
             return response
         response = self._gateway._invoke(self._task_id, self._purpose, self._guard,
             operation, request_bytes=len(encoded.encode('utf-8')))
+        if web_search and response.web_search is not None and self._record_web_search is not None:
+            self._record_web_search(response.web_search)
         if self._purpose != "planning" and response.tool_calls:
             raise LLMError("This model purpose returned forbidden tool calls")
         return response

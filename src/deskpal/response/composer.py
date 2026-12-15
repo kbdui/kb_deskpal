@@ -10,7 +10,8 @@ from typing import Any, Sequence
 from deskpal.llm.models import ChatMessage, LLMResponse
 from deskpal.llm.ports import LLMProvider
 from deskpal.conversation.summary import validate_summary
-from deskpal.llm.context import role_view, history_view, summary_view, memory_view
+from deskpal.llm.context import (REPLY_FORMAT_INSTRUCTION, TIME_CONTEXT_INSTRUCTION, clock_view,
+                                 history_view, memory_view, role_view, summary_view)
 
 from .models import ResponseDiagnostic, ResponseDraft
 from .protocol import (MAX_DEPTH, MAX_DIAGNOSTICS, MAX_ENVELOPE_BYTES, MAX_REPLY_BYTES,
@@ -28,20 +29,21 @@ _TOOL_INSTRUCTION = """只以对应的本轮 tool_results 报告执行结果；�
 """
 _QUERY_INSTRUCTION = """查询失败不证明“没有”；成功的空结果也仅表示本次查询范围内没有。
 """
-_MANAGEMENT_INSTRUCTION = """按 learning_receipt.management 逐项说明记住、更正或遗忘的结果：仅总状态为 completed 且该项 applied 才说已处理；unchanged 是无需修改，clarify 按 reason 提问。缺回执或仍待提交不说已完成；说明部分成功，遗忘时不复述被忘正文、不说聊天已删除。
+_MANAGEMENT_INSTRUCTION = """按 learning_receipt.management 逐项说明记住、更正或遗忘的结果：总状态 completed 且该项 applied 才说已处理；delivery_partial 指整理已保存但部分后续更新失效，delivery_pending 表示仍在投递，均不能宣称全部完成；unchanged 是无需修改，clarify 按 reason 提问。缺回执或仍待提交不说已完成；说明部分成功，遗忘时不复述被忘正文、不说聊天已删除。
 """
 _LEARNING_INSTRUCTION = """learning_receipt 中 completed 但无保存记录，不代表已保存；待确认不等于已采用。跳过、失败、回执不可用或交付未完成时不说已处理完；仅在与当前答复有关时说明。
 """
 _MEMORY_RECEIPT_INSTRUCTION = """[EXPRESSION] 只根据本轮记忆回执补齐给用户的答复，不重新规划、不调用工具。保留已有正文的主题、口吻和其它有效结论，只更正或补充与记忆操作有关的部分。草稿不是执行回执。草稿为空时，按本轮请求、记忆回执和已发生的工具结果简洁答复。不要展示内部编号或协议字段。
 """
 _QUERY_TOOLS = frozenset({'calendar_list', 'calendar_events', 'timer_list', 'timer_events', 'memory_search',
-                          'document_search', 'document_classify', 'task_list', 'read_text'})
+                          'document_search', 'document_classify', 'task_list', 'attention_list', 'read_text'})
 
 
 def _expression_instructions(*, results: Sequence[dict[str, Any]], receipt: Mapping[str, Any] | None,
                              response_intent: str, has_requirements: bool, authorization_rejected: bool,
                              memory_management_requested: bool, proactive: bool) -> str:
     sections = [_MEMORY_RECEIPT_INSTRUCTION if memory_management_requested else _INSTRUCTION]
+    sections.extend((REPLY_FORMAT_INSTRUCTION, '保留草稿中有用的排版。\n'))
     if proactive:
         sections.append('这是主动发言。围绕草稿中的新进展、看法或问题组织措辞；用前文自然承接，不把刚向用户说过的内容拼回这条消息。\n')
     if has_requirements:
@@ -194,6 +196,8 @@ def _history(history: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         for key in ("source_ref", "refs"):
             if key in item:
                 projected[key] = item[key]
+        if not assistant and item.get("turn_received_at"):
+            projected["turn_received_at"] = item["turn_received_at"]
         if assistant:
             projected["confirmed"] = False
             for key in ("draft_id", "draft_version"):
@@ -216,7 +220,7 @@ class ResponseComposer:
                 conversation_summary: Mapping[str, Any] | None = None,
                 response_intent: str = "answer", additional_requirements: Sequence[str] = (),
                 authorization_rejected: bool = False, memory_management_requested: bool = False,
-                proactive: bool = False) -> ResponseDraft:
+                proactive: bool = False, context_clock: Mapping[str, Any] | None = None) -> ResponseDraft:
         try:
             if not isinstance(request, str) or not isinstance(draft, str) or not isinstance(style, str) or type(structured) is not bool:
                 raise ValueError("response_input_invalid")
@@ -251,12 +255,16 @@ class ResponseComposer:
                        "learning_receipt": receipt, "response_intent": response_intent}
             if additional_requirements:
                 payload["additional_requirements"] = list(additional_requirements)
+            if context_clock is not None:
+                payload["context_clock"] = clock_view(context_clock)
             data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
             system = _expression_instructions(results=results, receipt=receipt, response_intent=response_intent,
                 has_requirements=bool(additional_requirements), authorization_rejected=authorization_rejected,
                 memory_management_requested=memory_management_requested, proactive=proactive) + ("\n补充表达要求：\n" + style if style else "") + (
                 protocol_instruction(reply_role=reply_role) if structured else
                 "\n仅输出完整、非空的自然语言正文，不加元数据。")
+            if context_clock is not None:
+                system += "\n" + TIME_CONTEXT_INSTRUCTION
             if len((system + data).encode("utf-8")) > MAX_INPUT_BYTES:
                 raise ValueError("response_input_limit")
             json_chat = None

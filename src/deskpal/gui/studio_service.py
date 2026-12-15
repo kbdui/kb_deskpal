@@ -12,7 +12,7 @@ from .studio_surface import StudioSurface
 CONNECTION_FIELDS = (
     "provider", "execution_location", "protocol", "credential_mode", "model", "base_url",
     "api_key_env", "timeout_seconds", "request_use_default", "expression_output_format",
-    "workspace_dir", "data_dir", "memory_mode", "embedding_provider", "model_cache_dir",
+    "data_dir", "memory_mode", "embedding_provider", "model_cache_dir",
 )
 
 
@@ -135,11 +135,13 @@ class StudioServiceWindow(StudioSurface):
         name = str(args.get("name", "")).strip()
         if action == "service-maintenance":
             self._shutdown("maintenance")
+        elif action == "resume-profile" and self.result.get("selected_id"):
+            self._shutdown("start")
         elif action == "profile-create" and name:
             self._send("profile_create", {"name": name})
         elif action == "profile-rename" and valid and name:
             self._send("profile_rename", {"profile_id": identity, "name": name})
-        elif action == "profile-select" and valid:
+        elif action == "profile-select" and valid and self.result.get("selected_id") is None:
             self._send("profile_select", {"profile_id": identity})
         elif action == "profile-delete" and valid and args.get("confirmed") == "on":
             self._send("profile_delete", {"profile_id": identity})

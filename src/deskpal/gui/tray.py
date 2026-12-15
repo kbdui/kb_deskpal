@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
 
+from .branding import APP_ICON
 from .preferences import GuiPreferences
 
 
 def _tray_icon() -> QIcon:
-    """Draw a small static fallback mark without depending on external assets."""
+    icon = QIcon(str(APP_ICON))
+    if not icon.isNull():
+        return icon
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
@@ -36,11 +41,11 @@ class TrayController(QObject):
         super().__init__(parent or window)
         self._window = window
         self._preferences = preferences
-        initially_available = bool(QSystemTrayIcon.isSystemTrayAvailable())
         self.supports_messages = bool(QSystemTrayIcon.supportsMessages())
         self._tray: QSystemTrayIcon | None = None
         self._menu: QMenu | None = None
-        if initially_available:
+        # During Windows login Explorer can create the tray after Deskpal starts.
+        if sys.platform == "win32" or QSystemTrayIcon.isSystemTrayAvailable():
             self._tray = QSystemTrayIcon(_tray_icon(), self)
             self._tray.setToolTip("DeskPal")
             self._menu = QMenu()

@@ -253,9 +253,14 @@ def test_memory_search_facts_compact_without_losing_uncertainty_or_query_scope()
 
 def test_explicit_memory_request_without_receipt_still_gets_management_rules() -> None:
     provider = RecordingProvider("刚才没能保存。")
+    received_at = "2026-12-04T23:58+08:00"
     ResponseComposer(provider).compose(request="请记住这件事", structured=False,
-        memory_management_requested=True, learning_receipt={"status": "failed", "saved_understandings": []})
-    assert "缺回执" in provider.calls[0][0][0].content
+        memory_management_requested=True, learning_receipt={"status": "failed", "saved_understandings": []},
+        context_clock={"kind": "context_clock", "timezone": "Asia/Shanghai", "request_received_at": received_at})
+    messages, _ = provider.calls[0]
+    assert "缺回执" in messages[0].content and "request_received_at" in messages[0].content
+    clock = json.loads(messages[1].content)["context_clock"]
+    assert clock["request_received_at"] == received_at and clock["now"].endswith("+08:00")
 
 
 class NativeRecordingProvider(RecordingProvider):

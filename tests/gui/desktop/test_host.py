@@ -1,5 +1,7 @@
 """Production composition exercised with temporary local adapters and a real Qt loop."""
 
+from pathlib import Path
+import sys
 from threading import Event
 
 from PySide6.QtCore import QSettings
@@ -11,6 +13,7 @@ from deskpal.config import load_config
 from deskpal.gui.bridge import ApplicationBridge
 from deskpal.gui.channel import Channel
 from deskpal.gui.host import DesktopHost
+from deskpal.gui import startup
 from tests.support.studio import edit_draft, evaluate
 from deskpal.gui.preferences import GuiPreferences
 from deskpal.planner.models import Plan
@@ -95,8 +98,35 @@ def test_host_factory_waits_for_queued_ready_and_initial_settings(qtbot, tmp_pat
         assert any(reply["operation"] == "settings" and reply["ok"] for reply in replies)
         assert any(reply["operation"] == "conversation_ensure_default" and reply["ok"] for reply in replies)
         assert any(reply["operation"] == "appearance_snapshot" and reply["ok"] for reply in replies)
+        assert not host.window.isVisible()
+        host.tray.restore_requested.emit()
+        qtbot.waitUntil(host.window.isVisible)
     finally:
         close(qtbot, host)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Shell Link")
+def test_login_shortcut_starts_in_background_and_upgrades_existing_link(tmp_path, monkeypatch):
+    import pythoncom
+
+    path = tmp_path / "Deskpal.lnk"
+    config = tmp_path / "test config.toml"
+    monkeypatch.setattr(startup, "_startup_shortcut", lambda: path)
+    registration = startup.StartupRegistration(config, offline=True)
+    registration.set_enabled(True)
+
+    def arguments():
+        shortcut = startup._shell_link()
+        shortcut.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
+        return shortcut.GetArguments(), shortcut.GetWorkingDirectory()
+
+    args, workdir = arguments()
+    assert args == f'-m deskpal.gui --background --config "{config}" --offline'
+    legacy_args = args.replace("--background ", "")
+    startup._write_shortcut(path, Path(sys.executable), legacy_args, tmp_path)
+    registration.upgrade()
+    registration.upgrade()
+    assert arguments() == (args, str(tmp_path))
 
 
 def test_production_host_runs_offline_request_and_releases_instance(qtbot, tmp_path, monkeypatch):

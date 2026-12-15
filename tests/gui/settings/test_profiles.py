@@ -223,3 +223,70 @@ def test_launcher_waits_for_host_and_profile_worker_before_new_host(qtbot, tmp_p
     failed.finished.emit()
     assert launcher.host is None and launcher.profile_window is not None
     assert "后台打开失败" in launcher.profile_window.status.text()
+
+
+def test_inline_role_switch_waits_for_teardown_and_restores_original_role_on_failure(qtbot, tmp_path):
+    path = tmp_path / "synthetic.toml"
+    path.write_text("# synthetic", encoding="utf-8")
+    hosts, workers = [], []
+
+    class Window(QWidget):
+        maintenance_requested = Signal()
+        profiles_requested = Signal()
+        settings_requested = Signal(str, dict, str)
+        setting_index = 0
+
+        def __init__(self):
+            super().__init__()
+            self.feedback = []
+
+        def settings_feedback(self, setting, text, **flags):
+            self.feedback.append((setting, text, flags))
+
+        def show_settings(self, index):
+            self.setting_index = index
+
+    class Host(QObject):
+        finished = Signal()
+        state_changed = Signal(str)
+
+        def __init__(self, factory, **kwargs):
+            super().__init__()
+            self.bridge = self
+            self.window = Window()
+            self.is_closing = False
+            qtbot.addWidget(self.window)
+            hosts.append(self)
+
+        def start(self):
+            pass
+
+        def shutdown(self):
+            self.is_closing = True
+
+    def worker_factory(*args, **kwargs):
+        worker = ControlledBridge()
+        workers.append(worker)
+        return worker
+
+    launcher = DesktopLauncher(path, lambda: None, host_factory=Host, profile_bridge_factory=worker_factory)
+    launcher.start()
+    old = hosts[0]
+    old.window.settings_requested.emit("profile_select", {"profile_id": "b", "previous_profile": "a"}, "")
+    assert old.is_closing and not workers
+    old.finished.emit()
+    assert workers[0].calls[-1][1:3] == ("profile_select", {"profile_id": "b"})
+    workers[0].complete({"selected_id": "b"})
+    assert workers[0].closing and len(hosts) == 1
+    workers[0].stopped.emit()
+    assert len(hosts) == 2 and launcher.profile_window is None
+    hosts[1].state_changed.emit("StartupFailed")
+    assert hosts[1].is_closing and len(workers) == 1
+    hosts[1].finished.emit()
+    assert workers[1].calls[-1][1:3] == ("profile_select", {"profile_id": "a"})
+    workers[1].complete({"selected_id": "a"})
+    workers[1].stopped.emit()
+    assert len(hosts) == 3
+    assert "已返回原角色" in hosts[2].window.feedback[-1][1]
+    hosts[2].state_changed.emit("Ready")
+    assert launcher.host is hosts[2] and launcher.profile_window is None

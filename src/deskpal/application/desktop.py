@@ -164,6 +164,13 @@ class DesktopFacade:
         if operation == "attentions":
             app._ready()
             return app.proactive.page(**args)
+        if operation == "proactive_activity":
+            from deskpal.proactive.presentation import activity_page
+            return activity_page(app, **args)
+        if operation == "reflection_settings" and not args:
+            return app.proactive.reflection_settings()
+        if operation == "reflection_settings_save":
+            return app.proactive.set_reflection_settings(**args)
         if operation == 'attention_end':
             app._ready()
             self._command(args)
@@ -211,6 +218,9 @@ class DesktopFacade:
             return app.presentation_snapshot()
         if operation == "tasks":
             offset, limit = self._page(args)
+            arrangements_only = args.pop("arrangements_only", False)
+            if type(arrangements_only) is not bool:
+                raise ValueError("Arrangement filter must be a boolean")
             if set(args) - {"status", "statuses"} or ("status" in args and "statuses" in args):
                 raise ValueError("Task page accepts one status filter")
             statuses: tuple[TaskStatus, ...] | None = None
@@ -225,14 +235,14 @@ class DesktopFacade:
                     raise ValueError("Task statuses must be a bounded list of state names")
                 statuses = tuple(TaskStatus(value) for value in raw_statuses)
                 if len(set(statuses)) != len(statuses): raise ValueError("Task statuses must be unique")
-            return app.task_page(offset=offset, limit=limit, statuses=statuses)
+            return app.task_page(offset=offset, limit=limit, statuses=statuses, arrangements_only=arrangements_only)
         if operation == "task":
             return app.review_task(**args)
-        if operation == "submit":
+        if operation in {"submit", "desktop_submit"}:
             self._command(args)
             if set(args) - {"request", "command_id", "use_policy", "conversation_id", "expected_conversation_epoch", "expected_context_epoch"}:
                 raise ValueError("Unsupported submission parameter")
-            task = app.submit(**args)
+            task = app.submit(**args, desktop_user=operation == "desktop_submit")
             return {**self._receipt(task), **app._conversation_repository.submission(task.id)}
         if operation == "confirm":
             self._command(args)

@@ -16,12 +16,14 @@ FIELDS = frozenset({'action', 'reply', 'organize_memory', 'memory_requests', 'co
 class PlanningOutputError(ValueError):
     def __init__(self, field: str, rule: str, *, code: str = 'fields_invalid',
                  missing: Any = (), extra: Any = (), expected: str = '', actual: str = '',
-                 line: int = 0, column: int = 0) -> None:
+                 line: int = 0, column: int = 0, output_shape: str = '', json_error: str = '',
+                 normalized: bool = False) -> None:
         self.field = field if field in FIELDS else 'unknown'
         self.rule, self.code = rule, code
         self.missing, self.extra = tuple(missing), tuple(extra)
         self.expected, self.actual = expected, actual
         self.line, self.column = line, column
+        self.output_shape, self.json_error, self.normalized = output_shape, json_error, normalized
         super().__init__('Planning output invalid: ' + self.field + '/' + self.rule)
 
     def diagnostic(self) -> dict[str, Any]:
@@ -30,7 +32,9 @@ class PlanningOutputError(ValueError):
             processing_missing_fields=list(self.missing), processing_missing_count=len(self.missing),
             processing_extra_fields=list(self.extra), processing_extra_count=len(self.extra),
             processing_expected_type=self.expected, processing_actual_type=self.actual,
-            **(dict(processing_json_line=self.line, processing_json_column=self.column) if self.line else {}))
+            **(dict(processing_json_line=self.line, processing_json_column=self.column) if self.line else {}),
+            **(dict(processing_output_shape=self.output_shape, processing_normalized=int(self.normalized)) if self.output_shape else {}),
+            **(dict(processing_json_error=self.json_error) if self.json_error else {}))
 
     def correction(self) -> str:
         reasons = {'field_set': '字段不完整或含未约定字段', 'wrong_type': '字段类型不正确',
@@ -61,7 +65,35 @@ def normalize(text: str) -> tuple[str, bool]:
     return text, text != original
 
 
-def parse(response: Any, *, initial: bool, origin: str, max_steps: int) -> tuple[Plan, bool]:
+def _syntax_error(text: str, error: json.JSONDecodeError, normalized: bool) -> PlanningOutputError:
+    """Classify decoder failures without copying a character from the model."""
+    if error.msg == 'Extra data':
+        shape, reason = 'trailing_data', 'extra_data'
+    else:
+        if text.startswith(('```', '<')):
+            shape = 'fenced_or_markup'
+        elif text.startswith('{'):
+            shape = 'malformed_object'
+        elif text.startswith('['):
+            shape = 'malformed_array'
+        elif error.pos == 0:
+            shape = 'text_before_object' if re.search(r'\{\s*(?:"|\})', text) else 'non_json_text'
+        else:
+            shape = 'malformed_value'
+        if error.msg.startswith('Invalid '):
+            reason = 'invalid_character'
+        elif 'delimiter' in error.msg:
+            reason = 'missing_delimiter'
+        else:
+            reason = {'Expecting value': 'expected_value',
+                      'Expecting property name enclosed in double quotes': 'expected_property',
+                      'Unterminated string starting at': 'unterminated_string'}.get(error.msg, 'other')
+    return PlanningOutputError('response', 'json_syntax', code='json_invalid', line=error.lineno,
+                               column=error.colno, output_shape=shape, json_error=reason, normalized=normalized)
+
+
+def parse(response: Any, *, initial: bool, origin: str, max_steps: int,
+          allow_local_continuation: bool = False) -> tuple[Plan, bool]:
     if not isinstance(response, LLMResponse) or not isinstance(response.content, str) or not isinstance(response.tool_calls, (tuple, list)):
         raise PlanningOutputError('response', 'wrong_type', expected='object', actual=value_type(response))
     try:
@@ -97,23 +129,23 @@ def parse(response: Any, *, initial: bool, origin: str, max_steps: int) -> tuple
         return Plan(response.content, tuple(calls), context=context), False
     text, normalized = normalize(response.content)
     if not text:
-        raise PlanningOutputError('reply', 'empty_text')
+        raise PlanningOutputError('reply', 'empty_text', output_shape='empty', normalized=normalized)
 
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in items:
             if key in result:
-                raise PlanningOutputError(key, 'duplicate_field', code='json_invalid')
+                raise PlanningOutputError(key, 'duplicate_field', code='json_invalid', json_error='duplicate_field')
             result[key] = value
         return result
 
     def invalid_constant(value: str) -> Any:
-        raise PlanningOutputError('response', 'json_syntax', code='json_invalid')
+        raise PlanningOutputError('response', 'json_syntax', code='json_invalid', json_error='non_finite_value')
 
     try:
         decision = json.loads(text, object_pairs_hook=pairs, parse_constant=invalid_constant)
     except json.JSONDecodeError as error:
-        raise PlanningOutputError('response', 'json_syntax', code='json_invalid', line=error.lineno, column=error.colno) from None
+        raise _syntax_error(text, error, normalized) from None
     except PlanningOutputError:
         raise
     except (ValueError, RecursionError):
@@ -143,6 +175,10 @@ def parse(response: Any, *, initial: bool, origin: str, max_steps: int) -> tuple
         raise PlanningOutputError('reply', 'invalid_text') from None
     if reply_bytes > MAX_REPLY_BYTES:
         raise PlanningOutputError('reply', 'byte_limit')
+    if action == 'continue' and allow_local_continuation:
+        if not decision['reply'].strip() or decision['organize_memory'] or memory_requests or decision.get('context') is not None:
+            raise PlanningOutputError('action', 'invalid_choice')
+        return Plan(decision['reply'], (), 'continue', organize_memory=False), normalized
     if action not in {'answer', 'clarify', 'quiet'}:
         raise PlanningOutputError('action', 'invalid_choice')
     if action == 'quiet' and origin == 'user':

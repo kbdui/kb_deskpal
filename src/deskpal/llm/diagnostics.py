@@ -9,9 +9,10 @@ NUMBERS = frozenset({'elapsed_ms', 'request_bytes', 'response_bytes', 'input_tok
     'cached_tokens', 'output_tokens', 'reasoning_tokens', 'http_status', 'retry_delay_ms',
     'processing_missing_count', 'processing_extra_count', 'processing_actual_bytes', 'processing_limit_bytes',
     'learning_attempt', 'learning_attempt_limit', 'learning_catalog_count', 'learning_understanding_count',
-    'learning_correction', 'processing_json_line', 'processing_json_column', 'planning_attempt', 'processing_normalized'})
+    'learning_correction', 'processing_json_line', 'processing_json_column', 'planning_attempt', 'processing_normalized',
+    'planning_local_tool_count', 'planning_returned_tool_count', 'planning_web_enabled'})
 CODES = frozenset({'provider_error', 'timeout', 'network', 'rate_limit', 'http_transient',
-    'http_error', 'output_limit', 'invalid_response', 'source_invalidated', 'interrupted',
+    'http_error', 'output_limit', 'invalid_response', 'empty_output', 'refusal', 'content_filtered', 'source_invalidated', 'interrupted',
     'json_invalid', 'fields_invalid', 'time_invalid', 'source_invalid', 'quote_invalid',
     'revision_conflict', 'proposal_invalid', 'commit_failed', 'input_limit', 'ok'})
 
@@ -32,7 +33,13 @@ ENUMS = {
     'processing_actual_type': {'object', 'array', 'string', 'number', 'boolean', 'null', 'other'},
     'processing_decision': {'retain', 'adopt', 'update', 'archive', 'merge', 'forget', 'unknown'},
     'learning_kind': {'turn', 'review'},
-    'planning_outcome': {'valid', 'invalid', 'corrected'},
+    'planning_outcome': {'valid', 'invalid', 'corrected', 'provider_failure'},
+    'planning_path': {'initial', 'after_results', 'general_correction', 'finish_correction'},
+    'planning_web_result': {'not_returned', 'completed', 'failed'},
+    'processing_output_shape': {'empty', 'non_json_text', 'text_before_object', 'trailing_data',
+        'fenced_or_markup', 'malformed_object', 'malformed_array', 'malformed_value'},
+    'processing_json_error': {'extra_data', 'expected_value', 'expected_property', 'missing_delimiter',
+        'unterminated_string', 'invalid_character', 'duplicate_field', 'non_finite_value', 'other'},
     'learning_outcome': {'saved', 'history_lookup', 'invalid_proposal', 'provider_failure', 'source_invalidated',
         'commit_failed', 'delivery_pending', 'revision_conflict', 'input_limit'},
 }

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, is_dataclass, replace
+from datetime import datetime, timezone, tzinfo
 import json
 from threading import RLock
 from time import monotonic
@@ -53,6 +54,18 @@ def _ref(value: Any) -> ConversationRef:
             or policy not in {"cloud_allowed", "local_only"}):
         raise ValueError("Invalid context reference")
     return ConversationRef(kind, identity, revision, policy)
+
+
+def _turn_time(value: str | None, zone: tzinfo) -> dict[str, str]:
+    if not value:
+        return {}
+    try:
+        instant = datetime.fromisoformat(value)
+        if instant.utcoffset() is not None:
+            return {"turn_received_at": instant.astimezone(zone).isoformat(timespec="minutes")}
+    except (ValueError, OverflowError):
+        pass
+    return {}
 
 
 class ConversationRuntime:
@@ -141,7 +154,7 @@ class ConversationRuntime:
                     "history_bytes": sum(turn.history_bytes for turn in window.turns)}
 
     def freeze(self, conversation_id: str, epoch: int, before_sequence: int, *,
-               cloud: bool, history_allowed: bool) -> dict[str, Any]:
+               cloud: bool, history_allowed: bool, zone: tzinfo = timezone.utc) -> dict[str, Any]:
         """冻结有来源的双方历史；旧要求不成为新的执行授权。
 
         Expression history owns provenance: historical user references are not
@@ -182,6 +195,7 @@ class ConversationRuntime:
                 source = {"kind": "dialogue_turn", "id": turn.task_id + ":user",
                           "revision": turn.sequence, "use_policy": turn.use_policy}
                 assistant_source = {**source, "id": turn.task_id + ":assistant"}
+                turn_time = _turn_time(turn.request_received_at, zone)
                 # Provenance is generated from the host's immutable turn, never
                 # inferred from prose (including apparent user confirmation).
                 # A draft version identifies one published response, not a
@@ -189,7 +203,7 @@ class ConversationRuntime:
                 history_round: tuple[dict[str, Any], ...] = (
                     {"role": "user", "content": turn.request, "verified": False,
                      "source_kind": "historical_user_reference", "instruction": False,
-                     "externally_verified": False, "source_ref": source, "refs": refs},
+                     "externally_verified": False, "source_ref": source, "refs": refs, **turn_time},
                     {"role": "assistant", "content": turn.response, "verified": False,
                      "source_kind": "assistant_proposal", "draft_id": assistant_source["id"],
                      "draft_version": turn.sequence, "confirmed": False,
@@ -215,7 +229,7 @@ class ConversationRuntime:
                     warnings.append("history_context_limit")
                 round_items: list[dict[str, Any]] = [
                     {"kind": "user_reference", "content": turn.request,
-                     "instruction": False, "source_ref": source, "refs": planning_refs},
+                     "instruction": False, "source_ref": source, "refs": planning_refs, **turn_time},
                     {"kind": "assistant_reference", "content": turn.response,
                      "instruction": False, "confirmed": False, "externally_verified": False,
                      "source_ref": assistant_source, "refs": planning_refs}]

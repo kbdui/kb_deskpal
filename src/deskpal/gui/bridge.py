@@ -37,7 +37,8 @@ class _Command:
 READ_OPERATIONS = frozenset({"attentions", "notification_policy", "conversation_task_location", "schedule_items", "task_review", "task_updates", "command_status", "conversation_list", "conversation_timeline", "conversation_item", "conversation_cleanup_status", "appearance_snapshot", "tools_catalog", "tool_detail", "plugins_catalog", "plugin_page", "reminder_feed", "reminder_detail", "tasks", "task", "memories", "goals", "goal", "milestones",
                              "bindings", "proposals", "proposal", "settings", "notification_feed",
                              "notification_validate", "presentation", "companion",
-                             "conversation_snapshot", "interaction_snapshot", "cleanup_status", "learning_records"})
+                             "conversation_snapshot", "interaction_snapshot", "cleanup_status", "learning_records", "workspace_status",
+                             "reflection_settings", "model_connection_settings", "role_profiles"})
 CONTROL_OPERATIONS = frozenset({"task_pause", "task_continue", "notification_control", "notification_quiet", "task_append_requirement", "task_answer", "conversation_clear", "conversation_delete", "cancel", "reject_tools", "diagnostics", "request_forget", "attention_end"})
 PRIVACY_ACTIONS = frozenset({"forget", "correct", "accept", "reject"})
 MAX_PENDING = 32
@@ -48,7 +49,8 @@ MAX_REPLY_BYTES = 4194304
 def _error(exc: Exception) -> dict[str, str]:
     """Exceptions can contain user text or credentials; expose classified errors only."""
     from deskpal.assets.models import AssetError
-    if isinstance(exc, AssetError):
+    from deskpal.maintenance.errors import MaintenanceError
+    if isinstance(exc, (AssetError, MaintenanceError)):
         return {"code": exc.code, "message": exc.message}
     kind = type(exc).__name__
     if kind == "QueueFull":
@@ -108,6 +110,7 @@ class ApplicationBridge(QObject):
         self._remote_waiters: dict[str, Future[dict[str, Any]]] = {}
         self._remote_generation = 0
         self._mobile_path: Path | None = None
+        self._workspace_config_path: Path | None = None
         self._mobile_names: dict[str, str] = {}
         self._mobile: Any = None
         self._delivery_timer = QTimer(self)
@@ -197,6 +200,11 @@ class ApplicationBridge(QObject):
         if self._threads:
             raise RuntimeError("Configure mobile before starting the backend")
         self._mobile_path, self._mobile_names = path, dict(names)
+
+    def configure_workspace(self, path: Path) -> None:
+        if self._threads:
+            raise RuntimeError("Configure workspace before starting the backend")
+        self._workspace_config_path = path
 
     def update_mobile_names(self, names: dict[str, str]) -> None:
         self._mobile_names = dict(names)
@@ -376,6 +384,10 @@ class ApplicationBridge(QObject):
                 from deskpal.application.client import ClientGateway
                 if self._closing.is_set() or not command.guard():
                     raise RuntimeError("Remote access revoked")
+                task_id = command.parameters.get("task_id")
+                if (command.operation in {"task_append_requirement", "task_answer", "task_continue", "confirm", "reject_tools"}
+                        and isinstance(task_id, str) and self._app is not None):
+                    self._app.revoke_desktop_workspace_edit(task_id)
                 data = ClientGateway(facade).execute(command.operation, command.parameters)
                 if not command.guard():
                     raise RuntimeError("Remote access revoked")
@@ -388,8 +400,17 @@ class ApplicationBridge(QObject):
                 data = self._mobile.local(command.operation, command.parameters)
                 if self._closing.is_set():
                     self._mobile.reject_new()
+            elif command.operation in {"workspace_status", "workspace_save", "workspace_edit_save"}:
+                data = self._workspace_command(command.operation, command.parameters)
+            elif command.operation in {"model_connection_settings", "role_profiles"}:
+                data = self._settings_snapshot(command.operation, command.parameters)
+            elif command.operation == "workspace_attachment_path":
+                if self._app is None or set(command.parameters) != {"conversation_id", "item_id", "attachment_id"}:
+                    raise ValueError("Invalid workspace attachment lookup")
+                data = self._app.workspace_attachment_path(**command.parameters)
             else:
-                data = facade.execute(command.operation, command.parameters)
+                operation = "desktop_submit" if command.operation == "submit" else command.operation
+                data = facade.execute(operation, command.parameters)
             serialized = json.dumps(data, ensure_ascii=False, allow_nan=False)
             if len(serialized.encode("utf-8")) > MAX_REPLY_BYTES:
                 raise ValueError("Reply exceeds the view budget")
@@ -430,6 +451,47 @@ class ApplicationBridge(QObject):
                 self._deliver(envelope)
             else:
                 self._finish(command)
+
+    def _settings_snapshot(self, operation: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        if self._app is None or self._workspace_config_path is None or parameters:
+            raise ValueError("Settings snapshot is unavailable")
+        if operation == "role_profiles":
+            from deskpal.application.profiles import ProfileService
+            return ProfileService(self._workspace_config_path).execute("profile_list", {})
+        from deskpal.maintenance.setup import SetupService
+        status = SetupService(self._workspace_config_path).inspect()
+        llm = self._app.config.llm
+        locked = {field for field, source in status["sources"].items() if source in {"environment", "dotenv"}}
+        return {"base_url": llm.base_url, "model": llm.model, "revision": status["revision"],
+                "execution_location": llm.execution_location, "requires_key": llm.credential_mode != "none",
+                "credential_present": bool(llm.api_key), "configured": llm.ready,
+                "enable_service": status["values"]["provider"] == "offline" and "provider" not in locked,
+                "address_locked": "base_url" in locked, "model_locked": "model" in locked,
+                "credential_locked": bool({"credential_mode", "credential_ref"} & locked)}
+
+    def _workspace_command(self, operation: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        # This is a desktop-only command, outside the model and mobile gateways.
+        if self._app is None or self._workspace_config_path is None:
+            raise RuntimeError("Workspace configuration is unavailable")
+        from deskpal.maintenance.setup import SetupService
+
+        active = self._app.core.workspace_dir
+        setup = SetupService(self._workspace_config_path)
+        if operation == "workspace_status" and not parameters:
+            return {**setup.workspace_status(active), **self._app.workspace_edit_settings()}
+        if operation == "workspace_edit_save" and set(parameters) == {"enabled", "expected_revision"}:
+            status = setup.workspace_status(active)
+            if parameters["enabled"] is True and status["restart_required"]:
+                raise ValueError("Restart before enabling automatic edits in the new workspace")
+            return {**status, **self._app.set_workspace_edit(parameters["enabled"], parameters["expected_revision"])}
+        if (operation == "workspace_save" and set(parameters) == {"path", "expected_revision"}
+                and all(isinstance(value, str) for value in parameters.values())):
+            status = setup.save_workspace(parameters["path"], expected_revision=parameters["expected_revision"], active=active)
+            edit = self._app.workspace_edit_settings()
+            if status["restart_required"] and edit["auto_edit_enabled"]:
+                edit = self._app.set_workspace_edit(False, edit["auto_edit_revision"])
+            return {**status, **edit}
+        raise ValueError("Invalid workspace configuration command")
 
     def _loop(self, lane: Queue[_Command]) -> None:
         while not self._stopped.is_set():

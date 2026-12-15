@@ -1,5 +1,6 @@
 """Trusted review projection and exact permission sets over persisted plans."""
 
+from collections.abc import Callable
 from dataclasses import asdict
 import json
 from typing import TYPE_CHECKING, Any
@@ -14,7 +15,8 @@ if TYPE_CHECKING:
     from .service import ApplicationService
 
 
-def required_permissions(snapshot: PlanSnapshot, completed: int = 0) -> tuple[frozenset[str], frozenset[str]]:
+def required_permissions(snapshot: PlanSnapshot, completed: int = 0, *,
+                         preapproved: Callable[[str], bool] | None = None) -> tuple[frozenset[str], frozenset[str]]:
     specs = {spec.name: spec for spec in snapshot.tool_specs}
     ordinary: set[str] = set()
     high: set[str] = set()
@@ -22,6 +24,8 @@ def required_permissions(snapshot: PlanSnapshot, completed: int = 0) -> tuple[fr
         spec = specs.get(call.name)
         if spec is None:
             raise WorkflowBlocked("Persisted plan has an unknown tool contract")
+        if preapproved is not None and preapproved(call.name):
+            continue
         if spec.permission_level == PermissionLevel.CONFIRM:
             ordinary.add(call.name)
         elif spec.permission_level == PermissionLevel.HIGH_RISK:
@@ -79,7 +83,8 @@ class TaskReviewService:
         execution_candidate = task.status in {TaskStatus.WAITING, TaskStatus.NEEDS_REVIEW}
         if snapshot is not None:
             try:
-                ordinary, high = required_permissions(snapshot, len(attempts))
+                ordinary, high = required_permissions(snapshot, len(attempts),
+                    preapproved=lambda name: app._workspace_preapproved(task_id, name))
             except WorkflowBlocked:
                 blocked = "持久计划缺少可信工具契约，请重新提出意图。"
             specs = {spec.name: spec for spec in snapshot.tool_specs}
@@ -195,6 +200,7 @@ class TaskReviewService:
             "granted_in_current_process": permissions(granted[0] & ordinary, granted[1] & high),
             "missing_permissions": permissions(ordinary - granted[0], high - granted[1]),
             "available_actions": actions, "blocked_reason": blocked, "confirmation_state": state["state"],
+            "review_verdict": None if cleared else raw["review_verdict"],
             "execution_progress": {"completed": completed_steps, "remaining_count": len(steps)},
             "rejected_operations": rejected_operations,
             "continuing_after_rejection": bool(rejections) and snapshot is not None and snapshot.plan.action == "continue",

@@ -11,12 +11,13 @@ import re
 import socket
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any
 
 from deskpal.config import LLMConfig
-from deskpal.tools.models import ToolCall, ToolSpec
+from deskpal.tools.models import ToolCall, ToolResult, ToolSpec
 
 from .errors import LLMError, RetryableLLMError
 from .models import ChatMessage, LLMResponse, LLMUsage
@@ -323,6 +324,67 @@ class OpenAILLMProvider:
         self._transport = transport or (_local_transport if values.execution_location == "local" else _default_transport)
         self._url = validate_connection_url(selected_url, values.execution_location) + "/responses"
 
+    @property
+    def supports_web_search(self) -> bool:
+        endpoint = urlsplit(self._url)
+        return (self.is_cloud and self.model == "deepseek-flash" and endpoint.scheme == "https"
+                and endpoint.hostname == "api.deepseek.com" and endpoint.port in (None, 443))
+
+    @staticmethod
+    def _web_result(output: list[Any], request_id: str) -> ToolResult | None:
+        searches = [item for item in output if isinstance(item, dict) and item.get("type") == "web_search_call"]
+        if not searches:
+            return None
+        completed = [item for item in searches if item.get("status") == "completed"]
+        if not completed:
+            return ToolResult(False, error="DeepSeek 未完成这次联网搜索。",
+                              tool_name="deepseek_web_search", call_id=request_id)
+
+        def source_url(value: Any) -> str:
+            if not isinstance(value, str) or len(value) > 2048 or any(char.isspace() for char in value):
+                return ""
+            try:
+                parsed = urlsplit(value)
+                if parsed.scheme in ("http", "https") and parsed.hostname and parsed.username is None:
+                    return value
+            except ValueError:
+                pass
+            return ""
+
+        sources: dict[str, dict[str, str]] = {}
+        for item in completed:
+            action = item.get("action")
+            if not isinstance(action, dict):
+                continue
+            candidates = action.get("sources")
+            if not isinstance(candidates, list):
+                page = action.get("page")
+                candidates = [page] if isinstance(page, dict) else []
+            for source in candidates:
+                if not isinstance(source, dict) or not (url := source_url(source.get("url"))) or url in sources:
+                    continue
+                limits = {"title": 240, "snippet": 420, "site_name": 100, "published_at": 40}
+                sources[url] = {"url": url, **{key: value.strip()[:limit] for key, limit in limits.items()
+                    if isinstance(value := source.get(key), str) and value.strip()}}
+
+        cited: dict[str, None] = {}
+        for item in output:
+            if not isinstance(item, dict) or item.get("type") != "message" or not isinstance(item.get("content"), list):
+                continue
+            for part in item["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("annotations"), list):
+                    continue
+                for citation in part["annotations"]:
+                    if not isinstance(citation, dict) or citation.get("type") != "url_citation":
+                        continue
+                    if url := source_url(citation.get("url")):
+                        title = citation.get("title")
+                        sources.setdefault(url, {"url": url, "title": title.strip()[:240] if isinstance(title, str) else ""})
+                        cited[url] = None
+        selected = [sources[url] for url in dict.fromkeys((*cited, *sources))][:8]
+        return ToolResult(True, {"sources": selected, "cited_urls": list(cited)[:8], "search_steps": len(searches)},
+                          tool_name="deepseek_web_search", call_id=request_id)
+
     @staticmethod
     def _validate_url(value: Any) -> str:
         return validate_base_url(value)
@@ -347,7 +409,13 @@ class OpenAILLMProvider:
     def chat(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec] = ()) -> LLMResponse:
         return self._chat(messages, tools=tools, json_output=False)
 
-    def _chat(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec], json_output: bool) -> LLMResponse:
+    def chat_with_web_search(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec] = ()) -> LLMResponse:
+        if not self.supports_web_search:
+            raise LLMError("DeepSeek web search is unavailable for this connection")
+        return self._chat(messages, tools=tools, json_output=False, web_search=True)
+
+    def _chat(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec], json_output: bool,
+              web_search: bool = False) -> LLMResponse:
         _validate_inputs(messages, tools)
         if json_output and (tools or any(message.role == "tool" or message.tool_calls for message in messages)):
             raise LLMError("Native JSON output cannot use tools")
@@ -366,11 +434,18 @@ class OpenAILLMProvider:
             payload["max_output_tokens"] = self.max_output_tokens
         if json_output:
             payload["text"] = {"format": {"type": "json_object"}}
-        if tools:
-            payload["tools"] = [{"type": "function", "name": spec.name, "description": spec.description,
-                                 "parameters": dict(spec.parameters), "strict": False} for spec in tools]
+        declarations = [{"type": "function", "name": spec.name, "description": spec.description,
+                         "parameters": dict(spec.parameters), "strict": False} for spec in tools]
+        if web_search:
+            declarations.append({"type": "deepseek_web_search"})
+            payload["reasoning"] = {"effort": "high" if tools else "none"}
+            if not tools and all(message.role in {'system', 'user'} and not message.tool_calls for message in messages):
+                payload["instructions"] = "\n\n".join(message.content for message in messages if message.role == 'system')
+                payload["input"] = "\n\n".join(message.content for message in messages if message.role == 'user')
+        if declarations:
+            payload["tools"] = declarations
         raw = self._request(_json_dump(payload).encode("utf-8"))
-        response = self._parse_response(raw)
+        response = self._parse_response(raw, web_search=web_search)
         if json_output and response.tool_calls:
             raise LLMError("Native JSON output returned forbidden tool calls")
         return response
@@ -421,21 +496,28 @@ class OpenAILLMProvider:
             # A trusted injected transport may use its own exception types.
             raise LLMError("LLM request failed") from None
 
-    def _parse_response(self, raw: Any) -> LLMResponse:
+    @staticmethod
+    def _completed_output(raw: Any) -> list[Any]:
         if not isinstance(raw, dict) or not isinstance(raw.get("output"), list):
             raise LLMError("Malformed LLM response")
         if (raw.get("error") is not None or raw.get("incomplete_details") is not None
                 or raw.get("status", "completed") != "completed"):
-            limit = isinstance(raw.get('incomplete_details'), dict) and raw['incomplete_details'].get('reason') == 'max_output_tokens'
-            raise LLMError("LLM response failed or is incomplete", code='output_limit' if limit else 'invalid_response')
+            details = raw.get('incomplete_details')
+            reason = details.get('reason') if isinstance(details, dict) else None
+            code = 'output_limit' if reason == 'max_output_tokens' else 'content_filtered' if reason == 'content_filter' else 'invalid_response'
+            raise LLMError("LLM response failed or is incomplete", code=code)
+        return raw["output"]
+
+    def _parse_response(self, raw: Any, *, web_search: bool = False) -> LLMResponse:
         texts: list[str] = []
         calls: list[ToolCall] = []
         ids: set[str] = set()
-        for item in raw["output"]:
+        output = self._completed_output(raw)
+        for item in output:
             if not isinstance(item, dict):
                 raise LLMError("Malformed LLM output item")
             kind = item.get("type")
-            if kind == "reasoning":
+            if kind == "reasoning" or (web_search and kind == "web_search_call"):
                 continue
             if item.get("status", "completed") != "completed":
                 raise LLMError("LLM output is incomplete")
@@ -446,7 +528,7 @@ class OpenAILLMProvider:
                     if not isinstance(part, dict):
                         raise LLMError("Malformed LLM message content")
                     if part.get("type") == "refusal":
-                        raise LLMError("LLM refused the request")
+                        raise LLMError("LLM refused the request", code='refusal')
                     if part.get("type") != "output_text" or not isinstance(part.get("text"), str):
                         raise LLMError("Unsupported LLM message content type")
                     texts.append(part["text"])
@@ -466,7 +548,7 @@ class OpenAILLMProvider:
                 raise LLMError("Unsupported LLM output type")
         content = "\n".join(texts)
         if not content.strip() and not calls:
-            raise LLMError("LLM returned no usable output")
+            raise LLMError("LLM returned no usable output", code='empty_output')
         usage = raw.get('usage')
         counted: LLMUsage | None = None
         if isinstance(usage, dict):
@@ -481,7 +563,8 @@ class OpenAILLMProvider:
         request_id = raw.get('id', '')
         if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', request_id):
             request_id = ''
-        return LLMResponse(content, tuple(calls), "openai", self.model, counted, request_id)
+        return LLMResponse(content, tuple(calls), "openai", self.model, counted, request_id,
+                           self._web_result(output, request_id) if web_search else None)
 
 
 __all__ = ["OfflineLLMProvider", "OpenAILLMProvider"]

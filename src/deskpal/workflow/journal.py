@@ -47,6 +47,19 @@ class ExecutionJournal:
             row = conn.execute("SELECT kind,basis FROM task_origin WHERE task_id=?", (task_id,)).fetchone()
             return dict(row) if row else {"kind": "user", "basis": "current user request"}
 
+    def record_web_search(self, task_id: str, result: ToolResult) -> None:
+        """External observations do not occupy local execution steps or require replay."""
+        with self.store.transaction() as conn:
+            self.store.check_dependencies(conn, task_id)
+            self.store.record_event('model_web_search', task_id, _result_dict(result))
+
+    def web_search_result(self, task_id: str) -> ToolResult | None:
+        with self.store.read_connection() as conn:
+            row = conn.execute("SELECT data FROM audit_outbox WHERE task_id=? AND event='model_web_search' "
+                               "ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
+        data = json.loads(row[0]) if row else None
+        return ToolResult(**data) if data else None
+
     def append_amendment(self, task_id: str, content: str, command_id: str) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip() or len(content.encode("utf-8")) > 8192 or not isinstance(command_id, str) or not command_id or len(command_id) > 200:
             raise ValueError("Invalid task amendment")
@@ -244,11 +257,17 @@ class ExecutionJournal:
 
     def review(self, task_id: str) -> dict[str, Any]:
         """Read the task, immutable plan and attempts in one workflow transaction."""
-        with self.store.transaction():
+        with self.store.transaction() as conn:
             task = self.tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
-            return {"task": task, "plan": self.get_plan(task_id), "attempts": self.attempts(task_id)}
+            decision = None
+            if task.status == TaskStatus.UNCERTAIN:
+                row = conn.execute("""SELECT json_extract(data,'$.verdict') FROM audit_outbox
+                    WHERE task_id=? AND event='uncertain_reviewed' ORDER BY sequence DESC LIMIT 1""", (task_id,)).fetchone()
+                decision = row[0] if row is not None else None
+            return {"task": task, "plan": self.get_plan(task_id), "attempts": self.attempts(task_id),
+                    "review_verdict": decision}
 
     def rejected_authorizations(self, task_id: str) -> tuple[dict[str, Any], ...]:
         """读取宿主在控制事务中保存的拒绝决定，不把拒绝伪装成工具执行结果。"""
@@ -307,7 +326,12 @@ class ExecutionJournal:
                 if result.tool_name and result.tool_name != call.name or result.call_id and result.call_id != call.call_id:
                     raise WorkflowBlocked("Step result does not match its immutable tool call")
                 body["tool_name"], body["call_id"] = call.name, call.call_id
-            omitted = bool(row["scrubbed"])
+            # 已经完成的历史回执保留。来源被遗忘之后才返回的正文不可重新引入，
+            # 只保存此次实际执行的成败，供中断恢复核对。
+            omitted = bool(row["scrubbed"]) or conn.execute("""SELECT 1 FROM dependency d JOIN memory_block m
+                ON d.object_id=m.memory_id WHERE d.task_id=? AND d.kind='memory'
+                UNION ALL SELECT 1 FROM context_dependency c JOIN memory_block m
+                ON c.object_id=m.memory_id WHERE c.task_id=? AND c.kind='memory' LIMIT 1""", (row["task_id"], row["task_id"])).fetchone() is not None
             try:
                 self.store.check_privacy(conn, row["task_id"])
             except WorkflowBlocked:
@@ -417,6 +441,11 @@ class ExecutionJournal:
                     self.store.check_dependencies(conn, task.id)
                 except WorkflowBlocked:
                     valid = False
+                if (valid and task.status == TaskStatus.CREATED and not task.cancel_requested and plan is not None
+                        and attempts and len(attempts) == len(plan.plan.steps) and self.tasks.yielded(task.id)
+                        and self.origin(task.id)['kind'] == 'proactive'):
+                    # 计划中所有操作均已结算，只有下一次模型判断等待执行。
+                    continue
                 loop_complete = plan is not None and plan.plan.action == "answer" and bool(json.loads(plan.canonical_json).get("decision_complete", False))
                 if all_succeeded and valid and loop_complete:
                     status = TaskStatus.CANCELLED if task.cancel_requested else TaskStatus.COMPLETED
@@ -454,9 +483,9 @@ class ExecutionJournal:
         self.store.validate_external(task_id)
         return self.tasks.resume(task_id)
 
-    def review_uncertain(self, task_id: str, verdict: str, evidence: str) -> Task:
-        if verdict not in {"occurred", "not_occurred", "unknown"} or not isinstance(evidence, str) or not evidence.strip():
-            raise ValueError("Review needs occurred/not_occurred/unknown and non-empty evidence")
+    def review_uncertain(self, task_id: str, verdict: str, evidence: str = "") -> Task:
+        if verdict not in ("occurred", "not_occurred", "unknown") or not isinstance(evidence, str):
+            raise ValueError("Review needs occurred/not_occurred/unknown and optional text evidence")
         if len(evidence.encode("utf-8")) > self.store.result_max_bytes:
             raise ValueError("Review evidence exceeds byte limit")
         with self.store.transaction() as conn:
@@ -464,8 +493,12 @@ class ExecutionJournal:
             if task is None or task.status != TaskStatus.UNCERTAIN:
                 raise WorkflowBlocked("Only uncertain tasks can be reviewed")
             scrubbed = conn.execute("SELECT scrubbed FROM task WHERE id=?", (task_id,)).fetchone()[0]
-            conn.execute("UPDATE attempt SET review_verdict=?,review_evidence=? WHERE task_id=? AND status='Uncertain'", (verdict, None if scrubbed else evidence, task_id))
+            note = evidence if not scrubbed and evidence.strip() else None
+            conn.execute("UPDATE attempt SET review_verdict=?,review_evidence=? WHERE task_id=? AND status='Uncertain'", (verdict, note, task_id))
             self.store.record_event("uncertain_reviewed", task_id, {"verdict": verdict})
+            conn.execute("UPDATE task SET revision=revision+1 WHERE id=?", (task_id,))
+            task = self.tasks.get(task_id)
+            assert task is not None
             return task
 
     def begin_deletion(self, memory_id: str, expected_revision: int) -> str:

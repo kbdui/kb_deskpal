@@ -2,6 +2,8 @@
 import json
 from hashlib import sha256
 from typing import Any
+from datetime import datetime
+from .contracts import MemoryItem
 from uuid import uuid4
 
 from .repository import SQLiteMemoryRepository, _json, _stamp
@@ -11,10 +13,90 @@ class LearningStore:
     def __init__(self, repository: SQLiteMemoryRepository) -> None:
         self.memory = repository
 
+    _HEADS = """ FROM memory_heads h JOIN memory_revisions r ON r.id=h.id AND r.revision=h.revision
+        JOIN memory_sources s ON s.id=r.source_id """
+    _LIVE = """ WHERE r.status IN ('candidate','disputed','accepted')
+        AND json_extract(r.draft,'$.kind') IN ('semantic','episodic')
+        AND coalesce(json_extract(r.draft,'$.expires_at'),'9999')>?
+        AND (? OR json_extract(s.payload,'$.use_policy')='cloud_allowed') """
+
+    def unlinked(self) -> list[tuple[str, str]]:
+        with self.memory._lock:
+            self.memory._expire_candidates(self.memory._now())
+            return list(self.memory._db.execute("""SELECT r.id,json_extract(s.payload,'$.task_id') AS task""" +
+                self._HEADS + """ WHERE json_extract(s.payload,'$.origin') IN ('user_message','user_confirmation')
+                AND task IS NOT NULL AND task!='' AND NOT EXISTS (SELECT 1 FROM learning_link l
+                WHERE l.memory_id=r.id AND l.kind='dialogue_turn' AND l.object_id=task||':user')"""))
+
+    def due(self, now: datetime, restricted: bool, attempts: dict) -> list[dict]:
+        with self.memory._lock:
+            self.memory._expire_candidates(self.memory._now())
+            rows = self.memory._db.execute("""SELECT r.id,r.revision,json_extract(r.draft,'$.review_after') AS due_at,
+                r.recorded_at""" + self._HEADS + self._LIVE + """ AND
+                (due_at<=? OR (due_at IS NULL AND r.status IN ('candidate','disputed')))""",
+                (_stamp(now), restricted, _stamp(now)))
+            from heapq import nsmallest
+            chosen = nsmallest(16, rows, key=lambda row: (attempts.get(row[0], {}).get('at', 0),
+                row[2] is None, row[2] or row[3], row[0]))
+            return [dict(kind='memory', id=row[0], revision=row[1]) for row in chosen]
+
+    def selected(self, ids, now: datetime, restricted: bool, *, management=False) -> dict[str, MemoryItem]:
+        if not ids:
+            return {}
+        clause = self._LIVE if not management else """ WHERE r.status IN ('candidate','disputed','accepted','archived')
+            AND (? OR json_extract(s.payload,'$.use_policy')='cloud_allowed') """
+        args = [restricted] if management else [_stamp(now), restricted]
+        with self.memory._lock:
+            self.memory._expire_candidates(self.memory._now())
+            rows = self.memory._db.execute('SELECT r.*,s.payload AS source_payload' + self._HEADS + clause +
+                'AND h.id IN (SELECT value FROM json_each(?))', (*args, json.dumps(list(ids))))
+            return {row['id']: self.memory._decode(row) for row in rows}
+
+    def relevant(self, request, now, restricted, known, tasks, excluded) -> list[MemoryItem]:
+        # 只为命中的前四条解码完整来源。词项匹配仍与召回共用同一个评分函数。
+        from .retrieval import _score, _terms
+        terms = _terms(request)
+        from heapq import nlargest
+        with self.memory._lock:
+            rows = self.memory._db.execute("""SELECT r.id,r.recorded_at,r.status,json_extract(s.payload,'$.task_id'),
+                json_extract(r.draft,'$.content')""" + self._HEADS + self._LIVE, (_stamp(now), restricted))
+            def ranked():
+                for identity, stamp, status, task, content in rows:
+                    if identity in excluded:
+                        continue
+                    score = _score(request, terms, content)
+                    if identity in known or task in tasks or score >= .25:
+                        yield score, status != 'accepted', stamp, identity
+            ids = [entry[-1] for entry in nlargest(4, ranked())]
+            items = self.selected(ids, now, restricted)
+            return [items[key] for key in ids if key in items]
+
     def job(self, identity: str) -> dict[str, Any] | None:
         with self.memory._lock:
             row = self.memory._db.execute('SELECT * FROM learning_job WHERE id=?', (identity,)).fetchone()
             return dict(row) if row else None
+
+    def proactive_review_summaries(self, attention_ids: list[str], limit: int) -> list[dict[str, Any]]:
+        """Read only the status and times needed by desktop activity history."""
+        with self.memory._lock:
+            db = self.memory._db
+            columns = 'id, task_id, status, created_at, updated_at'
+            linked = db.execute(f"""SELECT {columns} FROM learning_job
+                WHERE id IN (SELECT 'review:attention-review:' || value FROM json_each(?))""", (_json(attention_ids),))
+            rows = [dict(row) for row in linked]
+            standalone = db.execute(f"""SELECT {columns} FROM learning_job
+                WHERE id GLOB 'review:proactive-review:*'
+                ORDER BY updated_at DESC,id DESC LIMIT ?""", (limit,))
+            rows.extend(dict(row) for row in standalone)
+            return rows
+
+    def reviews_with_memory_changes(self, identities: list[str]) -> set[str]:
+        if not identities:
+            return set()
+        with self.memory._lock:
+            return {row[0] for row in self.memory._db.execute("""SELECT DISTINCT job_id FROM learning_record
+                WHERE job_id IN (SELECT value FROM json_each(?)) AND memory_id IS NOT NULL
+                  AND action IN ('buffered','adopt','update','merge','archive','forget')""", (_json(identities),))}
 
     @staticmethod
     def _organized_token(task_id: str) -> str:
@@ -88,7 +170,7 @@ class LearningStore:
             return int(job['attempts'])
 
     def finish(self, identity: str, status: str, error: str = '') -> None:
-        if status not in ('completed', 'failed', 'cancelled'):
+        if status not in ('completed', 'failed', 'cancelled', 'pending'):
             raise ValueError('Invalid learning outcome')
         with self.memory.batch():
             self.memory._db.execute('UPDATE learning_job SET status=?,error=?,updated_at=? WHERE id=?',
@@ -131,10 +213,17 @@ class LearningStore:
         with self.memory._lock:
             return [dict(row) for row in self.memory._db.execute("SELECT o.*,j.refs,j.task_id,j.conversation_id,j.conversation_epoch,j.privacy_epoch FROM learning_role_outbox o JOIN learning_job j ON j.id=o.job_id WHERE o.status='pending' ORDER BY j.created_at LIMIT 100")]
 
+    def delivery_progress(self, job_id: str, progress: dict[str, Any]) -> None:
+        with self.memory.batch():
+            self.memory._db.execute("""UPDATE learning_role_outbox
+                SET payload=json_set(payload,'$._delivery',json(?)) WHERE job_id=? AND status='pending'""",
+                (_json(progress), job_id))
+
     def ack(self, job_id: str, *, valid: bool) -> None:
         with self.memory.batch():
-            self.memory._db.execute('UPDATE learning_role_outbox SET status=?,payload=\'{}\' WHERE job_id=?',
-                                   ('applied' if valid else 'invalidated', job_id))
+            self.memory._db.execute("""UPDATE learning_role_outbox SET status=?,
+                payload=json_object('_delivery',json_extract(payload,'$._delivery'))
+                WHERE job_id=? AND status='pending'""", ('applied' if valid else 'invalidated', job_id))
 
     def records(self, limit: int = 50) -> list[dict[str, Any]]:
         if not 1 <= limit <= 100:

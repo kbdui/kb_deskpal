@@ -1,5 +1,5 @@
 """真实持久层及可控模型：续办、统一复查和情绪时间影响，不调用真实模型。"""
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 
 import pytest
@@ -29,11 +29,11 @@ def test_exact_memory_background_survives_confirmation_and_restart(loop_setup, r
     original = model.chat
     seen = []
     def chat(messages, *, tools=()):
-        if 'bounded request planner' in messages[0].content:
+        if messages[0].content.startswith('[PLANNING]'):
             seen.append('\n'.join(m.content for m in messages))
             if len(seen) == 1:
                 return LLMResponse('', (ToolCall('approved_probe', {'value': 'one'}),))
-            return LLMResponse('已根据原目标与真实结果完成。')
+            return LLMResponse('{"action":"answer","reply":"已根据原目标与真实结果完成。","organize_memory":false}')
         return original(messages, tools=tools)
     model.chat = chat
     task = app.submit('按雪杉项目预算和封面要求完成操作')
@@ -58,17 +58,30 @@ def test_exact_memory_background_survives_confirmation_and_restart(loop_setup, r
             assert active.close(timeout=10)
 
 
-def test_paused_task_keeps_memory_results_and_amendments(proactive_setup):
-    app, model, probe, _, _ = proactive_setup
+def test_paused_task_keeps_memory_results_and_amendments(proactive_setup, monkeypatch):
+    app, model, probe, clock, _ = proactive_setup
+    clock.now = datetime.fromisoformat('2026-12-04T15:40:09+00:00')
+
+    class ModelDateTime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return clock().astimezone(tz)
+
+    monkeypatch.setattr('deskpal.llm.context.datetime', ModelDateTime)
+    monkeypatch.setattr('deskpal.workflow.tasks.utc_now', clock)
+    _, conversation = user_turn(app)
+    clock.advance(18 * 60)
     app.memory.remember('项目雪杉必须保留蓝色封面')
     model.fn = lambda messages, tools: LLMResponse('', (ToolCall('probe', {'value': 'one'}), ToolCall('probe', {'value': 'two'})))
     probe.block = True
-    task = app.submit('按项目雪杉要求做两步，再判断')
+    task = app.submit('按项目雪杉要求做两步，再判断', conversation_id=conversation['id'],
+                      expected_context_epoch=conversation['context_epoch'])
     assert probe.entered.wait(5)
     app.pause_task(task.id, 'pause-memory')
     probe.release.set()
     assert app.wait(task.id, 10).status == TaskStatus.PAUSED
     app.append_requirement(task.id, '保留原预算并缩小处理范围', 'new-scope')
+    clock.advance(6 * 60)
     captured = []
     def finish(messages, tools):
         captured.append('\n'.join(m.content for m in messages))
@@ -79,6 +92,16 @@ def test_paused_task_keeps_memory_results_and_amendments(proactive_setup):
     assert 'actual-one' in captured[0] and '缩小处理范围' in captured[0]
     assert '蓝色封面' in captured[0] and '[UNTRUSTED MEMORY DATA]' in captured[0]
     assert probe.values == ['one', 'two']
+    before, after = (json.loads(next(message.content.split('\n', 1)[1] for message in messages
+        if message.content.startswith('[UNTRUSTED HISTORICAL REFERENCES]'))) for messages in model.requests[-2:])
+    initial = next(item for item in before if item['kind'] == 'context_clock')
+    resumed = next(item for item in after if item['kind'] == 'context_clock')
+    assert initial == dict(kind='context_clock', timezone='Asia/Shanghai',
+        request_received_at='2026-12-04T23:58+08:00', now='2026-12-04T23:58+08:00')
+    assert resumed == {**initial, 'now': '2026-12-05T00:04+08:00'}
+    for items in (before, after):
+        assert next(item for item in items if item['kind'] == 'user_reference')['turn_received_at'] == '2026-12-04T23:40+08:00'
+        assert 'turn_received_at' not in next(item for item in items if item['kind'] == 'assistant_reference')
 
 
 def seed(app, number, *, due=None):
@@ -234,7 +257,7 @@ def test_frozen_batch_survives_backend_restart(proactive_setup):
         assert reopened.close(timeout=10)
 
 
-def test_unchanged_unhandled_revision_stops_automatic_retries(proactive_setup):
+def test_unhandled_revision_remains_eligible_without_false_coverage(proactive_setup):
     app, model, _, clock, _ = proactive_setup
     item = seed(app, 'unchanged')
     for index in range(3):
@@ -243,7 +266,8 @@ def test_unchanged_unhandled_revision_stops_automatic_retries(proactive_setup):
         until(lambda: (app.learning.store.job('review:unhandled-' + str(index)) or {}).get('status') == 'completed')
         until(lambda: not app._dispatcher.diagnostics()['internal_active'])
         clock.advance(1000)
-    assert app.learning.review_candidates(clock()) == []
+    assert app.learning.review_candidates(clock())[0]['id'] == item.id
+    assert json.loads(app.proactive._meta('review_attempts'))[item.id]['count'] == 3
     assert json.loads(app.proactive._meta('review_coverage')) == {}
     assert app.learning.repository.get(item.id).revision == item.revision
     app.memory.correct(item.id, item.revision, '出现新信息后允许重新复核')
@@ -328,3 +352,26 @@ def test_emotion_tapers_to_expiry_and_delayed_delivery_keeps_original_time(tmp_p
         assert role.interaction_snapshot()['current_emotion']['reason_sources'] == '未决事项'
     finally:
         role.close()
+
+
+def test_failed_effect_does_not_block_other_followups(learning_setup, monkeypatch):
+    app, model = learning_setup
+    due = (app.proactive.clock() + timedelta(hours=1)).isoformat()
+    model.fn = lambda data: dict(empty(), followups=[dict(goal=goal, reason='有两件事',
+        due_at=due, sources=['user'], mode='internal') for goal in ('A', 'B')])
+    original = app.proactive.schedule_followup
+    calls = []
+    def interrupted(*args, **kwargs):
+        calls.append(kwargs['goal'])
+        if kwargs['goal']=='A':
+            raise OSError('temporary')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(app.proactive,'schedule_followup',interrupted)
+    result=turn(app,'请留意两件事')
+    for _ in range(4):
+        app.learning.recover()
+    receipt=app.learning.receipt(result.task_id)
+    assert receipt['status']=='delivery_partial'
+    assert calls.count('B') == 1 and calls.count('A') == 3
+    assert receipt['delivery']['followup:1']['status']=='applied'
+    assert len(model.inputs)==1

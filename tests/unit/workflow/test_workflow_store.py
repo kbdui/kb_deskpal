@@ -216,8 +216,10 @@ def test_forgetting_blocks_permanently_and_late_results_cannot_restore_body(work
         journal.check_task(task.id)
     journal.complete_deletion(job)
     journal.finish_step(attempt.id, ToolResult(True, "forgotten sensitive body", error="secret error"))
-    assert tasks.get(task.id).request == "[forgotten]"
-    assert journal.get_plan(task.id) is None
+    assert tasks.get(task.id).request == "synthetic request"
+    assert tasks.get(task.id).cancel_requested
+    with pytest.raises(WorkflowBlocked):
+        journal.check_task(task.id)
     assert journal.attempts(task.id)[0].result.output == {"output_omitted": True}
     assert journal.pending_deletions() == ()
     with pytest.raises(WorkflowBlocked):
@@ -232,7 +234,8 @@ def test_reopen_and_online_backup_preserve_queue(tmp_path):
     backup = tmp_path / "backup.sqlite3"
     store.backup(backup)
     with sqlite3.connect(backup) as connection:
-        assert connection.execute("SELECT version FROM schema_version").fetchone()[0] == 5
+        from deskpal.workflow.migrations import SCHEMA_VERSION
+        assert connection.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
     store.close()
     reopened = WorkflowStore(backup)
     assert PersistentTaskManager(reopened).get(task.id).request == "persist"
@@ -280,3 +283,21 @@ def test_forget_preserves_known_terminal_outcome_on_restart(workflow):
     journal.recover()
     assert tasks.get(task.id).status == TaskStatus.COMPLETED
     assert journal.attempts(task.id)[0].status == "Succeeded"
+
+
+def test_background_yield_survives_restart_and_keeps_elapsed_budget(workflow):
+    from deskpal.workflow.control import TaskControl
+    store, tasks, journal = workflow
+    background = running(tasks, journal)
+    journal.set_origin(background.id, 'proactive', 'follow-up')
+    step = journal.start_step(background.id, 0)
+    journal.finish_step(step.id, ToolResult(True, '已完成'))
+    user = tasks.submit('foreground', command_id='fg')
+    assert TaskControl(store).yield_background(background.id, 12)
+    assert tasks.yielded(background.id)
+    assert TaskControl(store).snapshot(background.id)['elapsed'] == 12
+    assert tasks.claim_next().id == user.id
+    tasks.update_status(user.id, TaskStatus.CANCELLED)
+    journal.recover()
+    assert tasks.claim_next().id == background.id
+    assert len(journal.attempts(background.id)) == 1

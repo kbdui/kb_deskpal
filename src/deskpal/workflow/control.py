@@ -78,6 +78,32 @@ class TaskControl:
                 return task
             return self.tasks.request_cancel(task_id)
 
+    def foreground_pending(self) -> bool:
+        with self.store.read_connection() as db:
+            return db.execute("""SELECT 1 FROM submission s WHERE status='Queued'
+                AND NOT EXISTS (SELECT 1 FROM task_origin o WHERE o.task_id=s.task_id AND o.kind='proactive')
+                AND NOT EXISTS (SELECT 1 FROM context_snapshot c WHERE c.task_id=s.task_id AND c.purpose='plugin_execution')
+                LIMIT 1""").fetchone() is not None
+
+    def yield_background(self, task_id: str, elapsed: float) -> bool:
+        """仅在一组工具已有完整回执时让位，暂停与重新入队在同一个事务提交。"""
+        with self.store.transaction() as db:
+            current = self.tasks.get(task_id)
+            if (not current or current.status != TaskStatus.RUNNING or current.cancel_requested
+                    or self.snapshot(task_id)['requested'] or not self.foreground_pending()):
+                return False
+            if not db.execute("SELECT 1 FROM task_origin WHERE task_id=? AND kind='proactive'", (task_id,)).fetchone():
+                return False
+            self.store.check_dependencies(db, task_id)
+            db.execute("INSERT OR IGNORE INTO task_control(task_id) VALUES(?)", (task_id,))
+            db.execute("UPDATE task_control SET checkpoint='yield',elapsed=elapsed+? WHERE task_id=?", (elapsed, task_id))
+            self.tasks.update_status(task_id, TaskStatus.PAUSED, result=current.result)
+            self.tasks.update_status(task_id, TaskStatus.CREATED, result=current.result)
+            if not db.execute("UPDATE submission SET status='Queued' WHERE task_id=? AND status='Claimed'", (task_id,)).rowcount:
+                raise WorkflowBlocked('Background task lost queue ownership')
+            self.store.record_event('background_yielded', task_id)
+            return True
+
     def checkpoint(self, task_id: str, mode: str, elapsed: float) -> bool:
         with self.store.transaction() as db:
             state = self.snapshot(task_id)

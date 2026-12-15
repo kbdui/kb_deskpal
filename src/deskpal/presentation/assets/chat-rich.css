@@ -1,0 +1,27 @@
+.chat-rich{min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.7}
+.chat-rich-plain{white-space:pre-wrap}
+.chat-rich>*{margin:0 0 .7em}
+.chat-rich>:last-child{margin-bottom:0}
+.chat-rich :is(h1,h2,h3,h4,h5,h6){line-height:1.35;font-weight:650;margin:1em 0 .45em}
+.chat-rich h1{font-size:1.36em}.chat-rich h2{font-size:1.22em}.chat-rich :is(h3,h4,h5,h6){font-size:1.08em}
+.chat-rich :is(ol,ul){padding-inline-start:1.5em}.chat-rich li+li{margin-top:.2em}
+.chat-rich blockquote{padding:.12em .85em;border-inline-start:3px solid var(--ds-line,#ddddec);color:var(--ds-muted,#596176)}
+.chat-rich a{color:var(--ds-accent,#514acb);text-decoration-thickness:1px;text-underline-offset:2px}
+.chat-rich hr{border:0;border-top:1px solid var(--ds-line,#e3e5ec)}
+.chat-rich code{font: .92em/1.55 ui-monospace,Consolas,monospace;background:var(--ds-soft,#efedf8);padding:.1em .3em;border-radius:4px}
+.chat-rich pre{overflow-x:auto;max-width:100%;margin:0;padding:10px 12px;white-space:pre;overscroll-behavior-inline:contain}
+.chat-rich pre code{background:none;padding:0;border-radius:0;white-space:pre}
+.chat-code{border:1px solid var(--ds-line,#e3e5ec);border-radius:8px;background:var(--ds-bg,#f7f7fb);overflow:hidden}
+.chat-code-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;border-bottom:1px solid var(--ds-line,#e3e5ec);color:var(--ds-muted,#596176);font-size:.85em}
+.chat-code-bar button{padding:3px 6px;cursor:pointer}
+.chat-table{max-width:100%;overflow-x:auto;overscroll-behavior-inline:contain}
+.chat-table table{border-collapse:collapse;min-width:100%;width:max-content;font-size:.93em}
+.chat-table :is(th,td){max-width:32ch;padding:.38em .7em;border:1px solid var(--ds-line,#e3e5ec);text-align:start;vertical-align:top}
+.chat-table th{background:var(--ds-bg,#f7f7fb);font-weight:650}
+.chat-math-display{display:block;max-width:100%;overflow-x:auto;text-align:center;padding:.35em 0}
+.chat-math math{font-size:1.08em}
+.chat-copy-field{position:fixed;inset:0 auto auto -9999px}
+.chat-attachments{display:grid;gap:6px;margin-top:9px;min-width:0}
+.chat-attachment{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding:7px 10px;border:1px solid var(--ds-line,#e3e5ec);border-radius:8px;font-size:.88em;min-width:0}
+.chat-attachment-name{flex:1 1 130px;min-width:0;overflow-wrap:anywhere}
+.chat-attachment button{white-space:nowrap}

@@ -475,6 +475,28 @@ class SQLiteMemoryRepository:
                 item = self._get(replacement[0][0])
             return item
 
+    def retrieval_heads(self, *, include_profiles: bool, lexical_match=None) -> tuple[MemoryItem, ...]:
+        """紧凑投影筛选后再解码证据，向量模式仍保留全部有效向量候选。"""
+        with self._lock:
+            self._open()
+            self._expire_candidates(self._now())
+            base = """ FROM memory_heads h JOIN memory_revisions r ON h.id=r.id AND h.revision=r.revision
+                WHERE r.status IN ('accepted','candidate','disputed')"""
+            if not include_profiles:
+                base += " AND coalesce(json_extract(r.draft,'$.profile_key'),'')=''"
+            args = ()
+            if lexical_match is not None:
+                candidates = self._db.execute("SELECT r.id,json_extract(r.draft,'$.profile_key'),"
+                    "json_extract(r.draft,'$.content')" + base)
+                ids = [identity for identity, profile, content in candidates if profile or lexical_match(content)]
+                if not ids:
+                    return ()
+                base += " AND h.id IN (SELECT value FROM json_each(?))"
+                args = (_json(ids),)
+            query = "SELECT r.*,s.payload AS source_payload" + base.replace('WHERE r.status',
+                'LEFT JOIN memory_sources s ON s.id=r.source_id WHERE r.status')
+            return tuple(self._decode(row) for row in self._db.execute(query, args))
+
     def list_items(self, *, status: MemoryStatus | None = None,
                    include_history: bool = False) -> tuple[MemoryItem, ...]:
         with self._lock:

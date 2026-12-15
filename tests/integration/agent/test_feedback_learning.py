@@ -259,9 +259,10 @@ def test_atomic_commit_failure_keeps_no_partial_buffer_or_learning_log(app_model
     assert not app.memory.list_items() and not app.learning.store.records()
 
 
-def test_source_revision_change_during_model_wait_rejects_late_result(app_model):
+@pytest.mark.parametrize('related', [True, False])
+def test_source_revision_change_during_model_wait_only_blocks_related_result(app_model, related):
     app, model = app_model
-    item = app.memory.remember('最初的消息')
+    item = app.memory.remember('新的讨论' if related else '最初的消息')
     entered, release = Event(), Event()
     def block(data):
         entered.set(); assert release.wait(8)
@@ -278,7 +279,7 @@ def test_source_revision_change_during_model_wait_rejects_late_result(app_model)
         app.wait(task.id, timeout=10)
     except WorkflowBlocked:
         pass
-    assert not any(item.draft.content == '过时推测' for item in app.memory.list_items())
+    assert any(item.draft.content == '过时推测' for item in app.memory.list_items()) is not related
 
 
 def test_clear_chat_preserves_memory_but_redacts_original_and_cancels_old_work(app_model):
@@ -334,7 +335,8 @@ def test_emotion_and_explicit_habit_are_applied_once_and_used_next_turn(app_mode
     model.fn = lambda data: empty()
     turn(app, '接着讨论')
     assert '不机械追问' in str(model.planning[-1])
-    assert model.expressions[-1]['role_context']['learned_habits'][0]['content'] == '适时自然结束，不机械追问'
+    assert '适时自然结束，不机械追问' in str(model.planning[-1])
+    assert not model.expressions  # 普通答复直接采用规划成稿。
 
 
 def test_inferred_habit_must_review_existing_buffer_and_preserve_identity(app_model):

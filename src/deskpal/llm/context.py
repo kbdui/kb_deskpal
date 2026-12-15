@@ -2,7 +2,27 @@
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
+
+
+TIME_CONTEXT_INSTRUCTION = (
+    "context_clock 是宿主时钟。有 request_received_at 时，原请求里的‘今天、明天’按它的时区和日期理解，"
+    "判断眼下以 now 为准。turn_received_at 是历史那轮开始的时间，追加消息可能更晚；"
+    "缺少准确时间且会影响判断时先问清。只在与话题有关时提到时间。"
+)
+
+REPLY_FORMAT_INSTRUCTION = (
+    "桌面和手机网页的回复正文按需排版：闲聊自然分段，对照多项数据时可用 Markdown 表格，"
+    "公式用 LaTeX（行内 $...$，独立公式 $$...$$），代码用代码块，引用网页用 Markdown 链接。\n"
+)
+
+
+def clock_view(clock: Mapping[str, Any]) -> dict[str, Any]:
+    """刷新模型看到的当前时间，保留宿主记录的原始收信时间。"""
+    zone = ZoneInfo(clock.get("timezone") or "UTC")
+    return {**clock, "now": datetime.now(zone).isoformat(timespec="minutes")}
 
 
 def role_view(role: Mapping[str, Any]) -> dict[str, Any]:
@@ -44,6 +64,8 @@ def history_view(history: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for index, item in enumerate(history):
         row: dict[str, Any] = {'role': item['role'], 'content': item['content'], 'source': f'history:{index}'}
+        if item['role'] == 'user' and item.get('turn_received_at'):
+            row['turn_received_at'] = item['turn_received_at']
         # 固定资料边界在系统指令中说明一次，模型视图不逐消息重复；宿主原记录保留。
         if item['role'] == 'assistant':
             row['confirmed'] = False
@@ -67,7 +89,10 @@ def references_view(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         elif kind == 'conversation_summary':
             result.append(summary_view(item) or {})
         elif kind in {'user_reference', 'assistant_reference'}:
-            result.append({'kind': kind, 'content': item['content'], 'source': f'history:{history_index}'})
+            row = {'kind': kind, 'content': item['content'], 'source': f'history:{history_index}'}
+            if kind == 'user_reference' and item.get('turn_received_at'):
+                row['turn_received_at'] = item['turn_received_at']
+            result.append(row)
             history_index += 1
         elif kind == 'task_origin':
             data = item.get('data', {})

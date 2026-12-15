@@ -194,15 +194,23 @@ def test_mobile_browser_pair_chat_reload_scroll_and_desktop_settings(qtbot, tmp_
         qtbot.waitUntil(lambda: evaluate(qtbot, view, "document.querySelector('#messages').textContent.includes('浏览器合成聊天')"), timeout=10000)
         assert evaluate(qtbot, view, "getComputedStyle(document.querySelector('.message.user .author')).justifyContent") == "flex-end"
         assert evaluate(qtbot, view, "document.documentElement.scrollWidth<=innerWidth")
+        evaluate(qtbot, view, """S.items.push({id:'rich-reply',sequence:99,kind:'assistant_message',
+            body:'|指标|数值|\\n|---|---|\\n|召回率|1|\\n\\n$$x^2$$',
+            attachments:[{id:'attachment',name:'周报.md',path:'research/周报.md',openable:true}]});render(true);true""")
+        assert evaluate(qtbot, view, "!!document.querySelector('.chat-table table') && !!document.querySelector('.chat-rich math')")
+        assert evaluate(qtbot, view, "document.querySelector('.chat-attachment button').dataset.copyFile === 'research/周报.md'")
+        assert evaluate(qtbot, view, "!document.querySelector('.chat-attachment a')")
         # 用足够长的合成记录检查滚动锚点；输入不会重建聊天容器。
         evaluate(qtbot, view, "S.items.push(...Array.from({length:30},(_,i)=>({id:'synthetic-'+i,sequence:100+i,kind:'assistant_message',body:'滚动验证。'.repeat(20)})));render(true);document.querySelector('#thread').scrollTop=200;render();true")
         assert evaluate(qtbot, view, "document.querySelector('#thread').scrollTop") == 200
         assert evaluate(qtbot, view, "document.querySelector('#bottom').hidden") is False
-        # 有任务时默认追加，用户可明确切回新消息；跟进无需额外创建任务。
-        evaluate(qtbot, view, "S.reviews={fake:{task_id:'fake',status:'Running',title:'合成工作'}};S.targetChosen=false;render();true")
+        # 唯一待补充的任务会成为输入目标，未受理的补充内容应保留。
+        evaluate(qtbot, view, "S.conversation.awaiting_input=[{task_id:'fake',revision:1,title:'合成工作'}];render();true")
         assert evaluate(qtbot, view, "S.target") == "fake"
         assert evaluate(qtbot, view, "document.querySelector('#input').placeholder.includes('补充')")
-        evaluate(qtbot, view, "window.savedRpc=rpc;rpc=async(op,p)=>op==='command_status'?{accepted:false}:op==='task_append_requirement'?{accepted:false,reason:'任务已收尾，输入已保留。'}:window.savedRpc(op,p);document.querySelector('#input').value='不能丢失的跟进内容';perform('task_append_requirement',{task_id:'fake',content:'不能丢失的跟进内容'});true")
+        evaluate(qtbot, view, """window.savedRpc=rpc;rpc=async(op,p)=>op==='command_status'?{accepted:false}:
+            op==='task_answer'?{accepted:false,reason:'任务已收尾，输入已保留。'}:window.savedRpc(op,p);
+            document.querySelector('#input').value='不能丢失的跟进内容';document.querySelector('#compose').requestSubmit();true""")
         qtbot.waitUntil(lambda: evaluate(qtbot, view, "!S.busy && !S.pending"))
         assert evaluate(qtbot, view, "document.querySelector('#input').value") == "不能丢失的跟进内容"
         evaluate(qtbot, view, "rpc=window.savedRpc;true")

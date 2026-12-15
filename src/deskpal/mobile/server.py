@@ -20,6 +20,7 @@ from deskpal.application.client import FIELDS
 from .access import AccessStore, Pairing
 
 ASSETS = Path(__file__).parent / "assets"
+CHAT_ASSETS = Path(__file__).parents[1] / "presentation" / "assets"
 MAX_BODY = 65536
 COOKIE = "deskpal_mobile"
 Call = Callable[[str, dict[str, Any], Callable[[], bool]], dict[str, Any]]
@@ -279,12 +280,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self.preflight():
             return
-        assets = {"/": ("index.html", "text/html; charset=utf-8"),
-                  "/mobile.js": ("mobile.js", "text/javascript; charset=utf-8"),
-                  "/mobile.css": ("mobile.css", "text/css; charset=utf-8")}
+        javascript = "text/javascript; charset=utf-8"
+        css = "text/css; charset=utf-8"
+        assets = {"/": (ASSETS / "index.html", "text/html; charset=utf-8"),
+                  "/mobile.js": (ASSETS / "mobile.js", javascript), "/mobile.css": (ASSETS / "mobile.css", css),
+                  "/chat-rich.css": (CHAT_ASSETS / "chat-rich.css", css),
+                  **{f"/{name}": (CHAT_ASSETS / name, javascript)
+                     for name in ("marked.umd.js", "katex.min.js", "chat-rich.js")}}
         if self.path in assets:
-            filename, kind = assets[self.path]
-            self.reply(200, (ASSETS / filename).read_bytes(), kind=kind)
+            path, kind = assets[self.path]
+            self.reply(200, path.read_bytes(), kind=kind)
         elif self.path == "/api/session":
             token = self.token()
             if not self.runtime.valid(token):

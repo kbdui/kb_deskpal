@@ -71,7 +71,8 @@ def validate_result(data: dict[str, Any], payload: dict[str, Any]) -> list[dict[
                 or user.get('previously_organized') or any(row['quote'] not in user.get('content', '') for row in wanted)):
             raise ValueError('Memory requests require current local user evidence')
     forgotten_sources = {row['original_source_key'] for row in payload.get('understandings', []) if row['id'] in forgotten}
-    for row in [*data['memories'], *data['reviews'], *data['habits'], *data.get('followups', [])]:
+    for row in [*data['memories'], *data['reviews'], *data['habits'], *data.get('followups', []),
+                *data.get('attention_changes', [])]:
         if row.get('decision') == 'forget':
             continue
         if (forgotten_sources.intersection(row['sources']) or row.get('target') in forgotten

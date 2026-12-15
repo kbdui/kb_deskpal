@@ -221,7 +221,12 @@ class SubmissionDispatcher:
             self._condition.notify_all()
         if active is not None:
             try:
-                self.tasks.request_cancel(active)
+                with self.tasks.store.transaction() as db:
+                    if db.execute("""SELECT 1 FROM attention a JOIN task t ON t.id=a.task_id
+                        WHERE a.task_id=? AND a.status='running' AND t.cancel_requested=0
+                        AND t.status IN ('Created','Planning','Running')""", (active,)).fetchone():
+                        self.tasks.store.record_event('proactive_shutdown_interrupted', active)
+                    self.tasks.request_cancel(active)
             except Exception as exc:
                 # A failed control write cannot prevent joining the actual
                 # running call or authorize releasing its live dependencies.
@@ -385,6 +390,14 @@ class SubmissionDispatcher:
                     result = stored_result(current, self.journal)
                 status = "Blocked" if result.status in {TaskStatus.PAUSED, TaskStatus.AWAITING_INPUT, TaskStatus.WAITING, TaskStatus.NEEDS_REVIEW,
                                                         TaskStatus.UNCERTAIN} else "Finished"
+                if result.status == TaskStatus.CREATED and self.tasks.yielded(task.id):
+                    # 让位已原子地恢复为 Queued，不能再写 Finished 或缓存临时结果。
+                    self._active_id = None
+                    self._active_confirmation = False
+                    self._active_grants = (frozenset(), frozenset())
+                    self._control_revision += 1
+                    self._condition.notify_all()
+                    continue
                 self.tasks.finish_submission(task.id, status=status)
                 try:
                     cacheable = len(canonical(asdict(result)).encode("utf-8")) <= self.tasks.store.result_max_bytes

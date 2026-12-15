@@ -32,6 +32,7 @@ class ConversationTurn:
     use_policy: str
     # Facts are canonical JSON strings: immutable and detached from callers.
     facts: tuple[str, ...] = ()
+    request_received_at: str | None = None
 
     @property
     def history_bytes(self) -> int:

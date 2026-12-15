@@ -1,5 +1,5 @@
 """主动聊天与提醒独立的持久暂停策略，不修改日程和系统权限。"""
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
@@ -28,14 +28,15 @@ class NotificationPolicy:
             db.execute('UPDATE notification_policy SET paused=0,until_at=NULL,revision=revision+1 WHERE paused=1 AND until_at IS NOT NULL AND until_at<=?', (now,))
             result = {row['kind']: dict(row) for row in db.execute('SELECT * FROM notification_policy')}
             result['quiet'] = dict(db.execute('SELECT quiet_start,quiet_end,reminder_bypass FROM notification_settings WHERE id=1').fetchone())
+            result['quiet']['reminder_bypass'] = bool(result['quiet']['reminder_bypass'])
             result['quiet']['timezone'] = str(self.zone)
             return result
 
     def allowed(self, kind: str) -> bool:
         return not bool(self.snapshot()[kind]['paused'])
 
-    def is_quiet(self, now: datetime | None = None) -> bool:
-        config = self.snapshot()['quiet']
+    def is_quiet(self, now: datetime | None = None, *, quiet: Mapping[str, int] | None = None) -> bool:
+        config = quiet if quiet is not None else self.snapshot()['quiet']
         local = (now or self.clock()).astimezone(self.zone)
         minute = local.hour * 60 + local.minute
         start, end = config['quiet_start'], config['quiet_end']

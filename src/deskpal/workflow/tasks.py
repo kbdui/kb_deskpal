@@ -182,7 +182,16 @@ class PersistentTaskManager:
                 raise ValueError("Task error must be a string or None")
             saved = canonical(_copy_json(result))
             if len(saved.encode("utf-8")) > self.store.result_max_bytes:
-                saved = canonical({"output_omitted": True})
+                from deskpal.llm.budget import compact
+                reduced = dict(result) if isinstance(result, dict) else {}
+                if isinstance(reduced.get("tool_results"), list):
+                    reduced["tool_results"] = [compact(item) for item in reduced["tool_results"] if isinstance(item, dict)]
+                reduced["output_omitted"] = True
+                saved = canonical(reduced)
+                if len(saved.encode()) > self.store.result_max_bytes:
+                    saved = canonical({key: reduced[key] for key in ("response","final_action","output_omitted") if key in reduced})
+                if len(saved.encode()) > self.store.result_max_bytes:
+                    saved = canonical({"output_omitted": True})
             scrubbed = conn.execute("SELECT scrubbed FROM task WHERE id=?", (task_id,)).fetchone()[0]
             try:
                 self.store.check_privacy(conn, task_id)
@@ -240,7 +249,8 @@ class PersistentTaskManager:
             return task
 
     def page_summaries(self, *, limit: int = 50, offset: int = 0,
-                       statuses: tuple[TaskStatus, ...] | None = None) -> dict[str, Any]:
+                       statuses: tuple[TaskStatus, ...] | None = None,
+                       arrangements_only: bool = False) -> dict[str, Any]:
         """Bounded metadata query never reads request or result body columns."""
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise ValueError("Task page limit must be 1..100 and offset non-negative")
@@ -248,11 +258,31 @@ class PersistentTaskManager:
                 or any(not isinstance(status, TaskStatus) for status in statuses)
                 or len(set(statuses)) != len(statuses)):
             raise ValueError("Task statuses must be a bounded tuple of unique TaskStatus members")
-        where = " WHERE status IN (" + ",".join("?" for _ in statuses) + ")" if statuses is not None else ""
+        filters = []
+        if statuses is not None:
+            filters.append("status IN (" + ",".join("?" for _ in statuses) + ")")
+        order = "created_at,id"
+        if arrangements_only:
+            # 已完成的聊天和内部维护不进安排。未执行的计划仍可在处理中查看。
+            filters.append("""scrubbed=0
+                AND NOT EXISTS (SELECT 1 FROM task_origin o WHERE o.task_id=task.id AND o.kind='proactive')
+                AND NOT EXISTS (SELECT 1 FROM context_snapshot c WHERE c.task_id=task.id AND c.purpose='plugin_execution')
+                AND (
+                    EXISTS (SELECT 1 FROM attempt a WHERE a.task_id=task.id)
+                    OR status IN ('Waiting','AwaitingInput','Paused','NeedsReview','Uncertain')
+                    OR (status IN ('Created','Planning','Running') AND (
+                        EXISTS (SELECT 1 FROM immutableplan p WHERE p.task_id=task.id AND p.scrubbed=0
+                            AND json_array_length(CASE WHEN json_valid(p.canonical_json) THEN p.canonical_json END,'$.steps')>0)
+                        OR EXISTS (SELECT 1 FROM decision_round d WHERE d.task_id=task.id
+                            AND json_array_length(d.body,'$.steps')>0)
+                    ))
+                )""")
+            order = "updated_at DESC,id DESC"
+        where = " WHERE " + " AND ".join(filters) if filters else ""
         parameters = tuple(status.value for status in statuses) if statuses is not None else ()
         with self.store.transaction() as conn:
             rows = conn.execute("SELECT id,status,revision,cancel_requested,created_at,updated_at "
-                "FROM task" + where + " ORDER BY created_at,id LIMIT ? OFFSET ?", (*parameters, limit + 1, offset)).fetchall()
+                "FROM task" + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*parameters, limit + 1, offset)).fetchall()
             items = [{**dict(row), "cancel_requested": bool(row["cancel_requested"])} for row in rows[:limit]]
             version = int(conn.execute("SELECT COALESCE(MAX(sequence),0) FROM audit_outbox").fetchone()[0])
             return {"items": items, "offset": offset, "has_more": len(rows) > limit, "version": version}
@@ -281,8 +311,14 @@ class PersistentTaskManager:
             return {"schema_version": 1, "sequence": sequence, "status": status.value,
                     "task_id": row["id"], "revision": row["revision"]}
 
+    def yielded(self, task_id: str) -> bool:
+        with self.store.read_connection() as db:
+            return db.execute("""SELECT 1 FROM submission s JOIN task_control c ON c.task_id=s.task_id
+                WHERE s.task_id=? AND s.status='Queued' AND c.checkpoint='yield'""", (task_id,)).fetchone() is not None
+
     def claim_next(self) -> Task | None:
         priority_sql = ("SELECT s.task_id FROM submission s WHERE s.status='Queued' ORDER BY "
+            "EXISTS(SELECT 1 FROM task_origin o WHERE o.task_id=s.task_id AND o.kind='proactive') OR "
             "EXISTS(SELECT 1 FROM context_snapshot c WHERE c.task_id=s.task_id AND c.purpose='plugin_execution'),s.sequence LIMIT 1")
         while True:
             with self.store.transaction() as conn:
@@ -425,6 +461,8 @@ class PersistentTaskManager:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             conn.execute("DELETE FROM companion_effect_outbox WHERE task_id=?", (task_id,))
+            conn.execute("DELETE FROM interest_topic WHERE source_task=?", (task_id,))
+            conn.execute("UPDATE attention SET goal='',basis='',refs='[]',status='cancelled' WHERE id IN (SELECT attention_id FROM work_checkpoint WHERE source_task=? OR root_task=?)", (task_id, task_id))
             conn.execute("UPDATE attention SET goal='',basis='',refs='[]',status='cancelled' WHERE task_id=? OR id IN (SELECT a.id FROM attention a,json_each(a.refs) r WHERE json_extract(r.value,'$.id') IN (?,?))", (task_id, task_id+":user", task_id+":assistant"))
             conn.execute("UPDATE dependency_version SET active=0,revision=revision+1 WHERE kind='dialogue_turn' AND object_id IN (?,?,?)", (task_id, task_id + ":user", task_id + ":assistant"))
             conn.execute("UPDATE submission SET status='Blocked' WHERE task_id=? AND status IN ('Queued','Claimed')", (task_id,))

@@ -214,7 +214,7 @@ class DesktopHost(QObject):
             self.notifications.clear_pending()
             self._hide_pet_chat()
             self._dispose_pet_chat()
-            if state == "Closing":
+            if state == "Closing" and (self._hidden_to_tray or self.window.isVisible()):
                 # A hidden close-to-tray window must remain available on timeout.
                 self.restore()
             if state == "Closed":
@@ -225,7 +225,8 @@ class DesktopHost(QObject):
         if self.bridge.state != "Closed" or self._finalized:
             return
         if not self.pet.settled or self.pet_chat is not None or self._retired_chats:
-            self.restore()
+            if self._hidden_to_tray or self.window.isVisible():
+                self.restore()
             self.window.status_message("正在关闭：后台已释放，等待桌宠图片和聊天窗口资源释放。")
             return
         self._finalized = True

@@ -39,7 +39,7 @@ ASSET_SCOPE = "four_sqlite_stores_and_managed_assets"
 PLUGIN_SCOPE = 'sqlite_stores_managed_assets_and_plugin_data'
 EXCLUSIONS = ["workspace_files", "configuration", ".env", "credentials", "model_cache", "logs"]
 # Frozen, recognized on-disk versions. Reading these never performs a migration.
-VERSIONS = {DATABASES[0]: {1, 2, 3, 4, 5, 6, 7, 8, 9}, DATABASES[1]: {1, 2, 3, 4}, DATABASES[2]: {1}, DATABASES[3]: {1, 2, 3, 4}}
+VERSIONS = {DATABASES[0]: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, DATABASES[1]: {1, 2, 3, 4}, DATABASES[2]: {1}, DATABASES[3]: {1, 2, 3, 4}}
 VERSIONS[PLUGIN_DATABASES[0]] = {1, 2, 3}
 _TABLES = {
     DATABASES[0]: {"schema_version", "task", "submission", "immutableplan", "attempt", "audit_outbox", "deletionjob", "memory_block"},
@@ -193,7 +193,7 @@ def _schema(connection: sqlite3.Connection, name: str) -> int:
             validate(connection)
             if version >= 5:
                 from deskpal.workflow.schema_v5 import validate as validate_p5
-                validate_p5(connection)
+                validate_p5(connection, attention_extensions=frozenset({'repeat_hours'}) if version >= 10 else frozenset())
             if version >= 6:
                 from deskpal.workflow.schema_v6 import validate as validate_diagnostics
                 validate_diagnostics(connection)
@@ -206,6 +206,12 @@ def _schema(connection: sqlite3.Connection, name: str) -> int:
             if version >= 9:
                 from deskpal.workflow.schema_v9 import validate as validate_v9
                 validate_v9(connection)
+            if version >= 10:
+                from deskpal.workflow.schema_v10 import validate as validate_v10
+                validate_v10(connection)
+            if version >= 11:
+                from deskpal.workflow.schema_v11 import validate as validate_v11
+                validate_v11(connection)
         if name == DATABASES[3] and version == 4:
             from deskpal.companion.schema import validate as validate_character
             validate_character(connection)

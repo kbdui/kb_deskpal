@@ -204,7 +204,7 @@ class WorkspaceSandbox:
 
     def delete_file(self, path: str) -> dict[str, str | int]:
         target = self.resolve_path(path)
-        size = len(self.read_bytes(path))
+        size = target.stat().st_size
         if self.resolve_path(path) != target:
             raise PathViolation("File path changed during delete")
         target.unlink()

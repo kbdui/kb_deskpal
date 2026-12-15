@@ -3,9 +3,11 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import sqlite3
 from typing import Any
 from uuid import uuid4
 
+from .scheduler import settle_runs
 from deskpal.tasks.models import TaskStatus
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.workflow.store import canonical
@@ -29,6 +31,10 @@ _HAS_FOLLOWUP_RESULT = f"""EXISTS(
 )"""
 
 
+class AttentionCapacityReached(WorkflowBlocked):
+    """Reject a new opportunity while letting already scheduled work run."""
+
+
 class ProactiveCoordinator:
     MIN_INTERVAL = 900
     MAX_ATTENTIONS = 1000
@@ -37,6 +43,7 @@ class ProactiveCoordinator:
         self.app, self.store, self.policy = app, app.store, policy
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         # 可信内置方法注册表；扩展方法只报告机会，不是插件执行框架。
+        self.trigger_errors: dict[str, str] = {}
         self.triggers: dict[str, Callable[[], None]] = {
             'event': self.collect, 'review': lambda: None,
             'opportunity': self.opportunity, 'fallback': self._review, 'maintenance': lambda: None,
@@ -55,13 +62,14 @@ class ProactiveCoordinator:
     def unregister_trigger(self, name: str) -> None:
         self.method(name, False)
         self.triggers.pop(name, None)
+        self.trigger_errors.pop(name, None)
 
     def page(self, offset: int = 0, limit: int = 50) -> dict[str, Any]:
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('Invalid attention page')
         with self.store.read_connection() as db:
             self.store.check_privacy(db)
-            rows = db.execute('SELECT id,goal AS title,basis AS description,method,due_at,expires_at,status,attempts,task_id,created_at FROM attention ORDER BY created_at DESC,id LIMIT ? OFFSET ?', (limit+1, offset)).fetchall()
+            rows = db.execute('SELECT id,goal AS title,basis AS description,method,due_at,expires_at,status,attempts,task_id,created_at,repeat_hours FROM attention ORDER BY created_at DESC,id LIMIT ? OFFSET ?', (limit+1, offset)).fetchall()
             return dict(items=[dict(row) for row in rows[:limit]], offset=offset, has_more=len(rows)>limit)
 
     def method(self, name: str, enabled: bool) -> None:
@@ -72,14 +80,14 @@ class ProactiveCoordinator:
             if not enabled:
                 if name == 'fallback':
                     self._meta('pending_review', '')
-                db.execute("UPDATE attention SET status='cancelled' WHERE method=? AND status IN ('pending','running')", (name,))
+                db.execute("UPDATE attention SET status='cancelled' WHERE method=? AND status IN ('pending','running','blocked')", (name,))
 
     def end_attention(self, id: str, expected_status: str, command_id: str) -> dict[str, Any]:
         """用户结束尚未开始的关注；状态核对与幂等回执同一事务提交。
 
         已在执行的事项通过任务控制取消，不能把“结束关注”假报为撤回操作。
         """
-        if not isinstance(id, str) or not 1 <= len(id) <= 200 or expected_status != 'pending':
+        if not isinstance(id, str) or not 1 <= len(id) <= 200 or expected_status not in {'pending', 'running', 'blocked'}:
             raise ValueError('Invalid attention selection')
         if not isinstance(command_id, str) or not command_id.strip() or len(command_id) > 200:
             raise ValueError('A stable command identity is required')
@@ -91,21 +99,26 @@ class ProactiveCoordinator:
             if old:
                 if json.loads(old[0]) != result: raise WorkflowBlocked('Command identity already used')
                 return result
-            row = db.execute('SELECT status FROM attention WHERE id=?', (id,)).fetchone()
-            if row is None or row[0] != expected_status:
+            row = db.execute('SELECT status,repeat_hours FROM attention WHERE id=?', (id,)).fetchone()
+            if row is None or row['status'] != expected_status or (expected_status == 'running' and row['repeat_hours'] is None):
                 raise WorkflowBlocked('关注状态已变化，请重新读取；正在执行的任务请使用任务控制。')
-            db.execute("UPDATE attention SET status='ended' WHERE id=? AND status='pending'", (id,))
+            db.execute("UPDATE attention SET status='ended' WHERE id=?", (id,))
             db.execute('INSERT INTO proactive_meta(key,value) VALUES(?,?)', (key, canonical(result)))
         return result
 
     def offer(self, *, key: str, method: str, goal: str, basis: str, refs: list[dict[str, Any]],
-              due_at: str | None = None, expires_at: str | None = None) -> str:
+              due_at: str | None = None, expires_at: str | None = None, repeat_hours: int | None = None) -> str:
         now = self.clock()
         if method not in self.triggers or not goal.strip() or len(goal.encode()) > 4096 or not basis.strip() or len(basis.encode()) > 4096:
             raise ValueError('Invalid attention')
         due = now if due_at is None else datetime.fromisoformat(due_at)
         end = now + timedelta(days=2) if expires_at is None else datetime.fromisoformat(expires_at)
-        if due.tzinfo is None or end.tzinfo is None or not now <= due < end <= now + timedelta(days=7):
+        window = timedelta(days=7)
+        if repeat_hours is not None:
+            if method != 'review' or type(repeat_hours) is not int or not 1 <= repeat_hours <= 720:
+                raise ValueError('Recurring follow-ups require chat mode and an interval of 1–720 hours')
+            window = timedelta(days=31)
+        if due.tzinfo is None or end.tzinfo is None or not now <= due < end <= now + window:
             raise ValueError('Attention requires a bounded aware time window')
         if not isinstance(key, str) or not 1 <= len(key) <= 200:
             raise ValueError('Invalid attention source key')
@@ -132,17 +145,20 @@ class ProactiveCoordinator:
                         reason = old['basis']
                     db.execute('UPDATE attention SET refs=?,basis=? WHERE id=?', (canonical(selected), reason, old['id']))
                 return str(old[0])
-            if db.execute('SELECT COUNT(*) FROM attention').fetchone()[0] >= self.MAX_ATTENTIONS:
-                raise WorkflowBlocked('Attention capacity reached')
-            db.execute('INSERT INTO attention(id,source_key,method,goal,basis,refs,due_at,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                (identity, key, method, goal, basis, canonical(refs), due.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat(), now.isoformat()))
+            if db.execute("SELECT COUNT(*) FROM attention WHERE status IN ('pending','running','blocked')").fetchone()[0] >= self.MAX_ATTENTIONS:
+                raise AttentionCapacityReached('Attention capacity reached')
+            db.execute('INSERT INTO attention(id,source_key,method,goal,basis,refs,due_at,expires_at,created_at,repeat_hours) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (identity, key, method, goal, basis, canonical(refs), due.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat(), now.isoformat(), repeat_hours))
         return identity
 
-    def schedule(self, task_id: str, goal: str, reason: str, due_at: str, mode: str = 'chat') -> str:
+    def schedule(self, task_id: str, goal: str, reason: str, due_at: str, mode: str = 'chat', *,
+                 repeat_hours: int | None = None) -> str:
         due = datetime.fromisoformat(due_at)
         now = self.clock()
         due = max(due, now + timedelta(seconds=self.MIN_INTERVAL))
         origin = self.app.journal.origin(task_id)
+        if repeat_hours is not None and origin['kind'] != 'user':
+            raise WorkflowBlocked('周期跟进须由用户明确委托后登记，已登记的周期会自动续跑。')
         with self.store.read_connection() as db:
             own = db.execute('SELECT refs FROM attention WHERE task_id=?', (task_id,)).fetchone()
             turn = self.app._humanization.turn(task_id)
@@ -160,15 +176,14 @@ class ProactiveCoordinator:
                 own = dict(kind='reflection', id=task_id, revision=1)
                 if read(self.app, task_id) is not None:
                     refs = [own, *(ref for ref in refs if ref != own)][:16]
-        with self.store.read_connection() as db:
-            count = db.execute("SELECT COUNT(*) FROM attention WHERE refs=? AND created_at>=?", (canonical(refs), (now-timedelta(days=1)).isoformat())).fetchone()[0]
-        if count >= 4:
-            raise WorkflowBlocked('This source has reached the daily recheck budget')
-        return self.schedule_followup('task:' + sha256(canonical([task_id, goal, reason, due_at, mode]).encode()).hexdigest(),
-            goal=goal, reason=reason, due_at=due.isoformat(), mode=mode, refs=refs)
+        identity: list[str | int] = [task_id, goal, reason, due_at, mode]
+        if repeat_hours is not None:
+            identity.append(repeat_hours)
+        return self.schedule_followup('task:' + sha256(canonical(identity).encode()).hexdigest(),
+            goal=goal, reason=reason, due_at=due.isoformat(), mode=mode, refs=refs, repeat_hours=repeat_hours)
 
     def schedule_followup(self, command: str, *, goal: str, reason: str, due_at: str,
-                          mode: str, refs: list[dict[str, Any]]) -> str:
+                          mode: str, refs: list[dict[str, Any]], repeat_hours: int | None = None) -> str:
         """聊天工具和反馈学习共用关注记录；内部维护不产生另一套情绪定时器。"""
         if mode not in {'internal', 'chat', 'reflection'}:
             raise ValueError('Invalid follow-up mode')
@@ -184,9 +199,10 @@ class ProactiveCoordinator:
                 (canonical(clean), (now - timedelta(days=1)).isoformat())).fetchone()[0]
         if count >= 4:
             raise WorkflowBlocked('This source has reached the daily recheck budget')
+        horizon = timedelta(days=31 if repeat_hours is not None else 7)
         return self.offer(key=key, method={'internal': 'maintenance', 'chat': 'review', 'reflection': 'reflection'}[mode],
             goal=goal, basis=reason, refs=clean, due_at=due.isoformat(),
-            expires_at=min(due + timedelta(days=1), now + timedelta(days=7)).isoformat())
+            expires_at=min(due + timedelta(days=1), now + horizon).isoformat(), repeat_hours=repeat_hours)
 
     def _refresh_due_sources(self, row: dict[str, Any]) -> dict[str, Any]:
         """到期时换用最新依据；执行中仍严格校验冻结版本，避免旧结论提交。"""
@@ -198,7 +214,9 @@ class ProactiveCoordinator:
                 if item is not None and self.app._memory_runtime.valid(((item.id, item.revision),)):
                     refs.append({**ref, 'id': item.id, 'revision': item.revision})
             elif ref['kind'] == 'dialogue_turn':
-                if self.app._humanization.reference_policy(ref['kind'], ref['id'], ref['revision']) is not None:
+                # 有回复出口的跟进要保留原会话依据，失效时结束，避免换到日常聊天。
+                if (row['method'] != 'maintenance' or
+                        self.app._humanization.reference_policy(ref['kind'], ref['id'], ref['revision']) is not None):
                     refs.append(ref)
             else:
                 refs.append(ref)
@@ -215,9 +233,12 @@ class ProactiveCoordinator:
     def valid(self, row: dict[str, Any]) -> bool:
         if row['status'] in {'invalidated', 'cancelled', 'expired'}:
             return False
-        if row['method'] not in self.triggers or self.clock() >= datetime.fromisoformat(row['expires_at']):
+        if row['method'] not in self.triggers or (row['repeat_hours'] is None and self.clock() >= datetime.fromisoformat(row['expires_at'])):
             return False
         with self.store.read_connection() as db:
+            if self.app.config.llm.is_cloud and db.execute(
+                    "SELECT 1 FROM interest_topic WHERE attention_id=? AND use_policy='local_only'", (row['id'],)).fetchone():
+                return False
             if not db.execute('SELECT enabled FROM proactive_method WHERE name=?', (row['method'],)).fetchone()[0]:
                 return False
             if row['method'] == 'opportunity':
@@ -257,6 +278,24 @@ class ProactiveCoordinator:
                 db.execute('INSERT INTO proactive_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
             row = db.execute('SELECT value FROM proactive_meta WHERE key=?', (key,)).fetchone()
             return str(row[0]) if row else ''
+
+    def reflection_settings(self) -> dict[str, Any]:
+        return json.loads(self._meta('reflection_settings') or
+                          '{"free_enabled":true,"interval_hours":4,"daily_limit":3}')
+
+    def set_reflection_settings(self, free_enabled: bool, interval_hours: int, daily_limit: int) -> dict[str, Any]:
+        if (type(free_enabled) is not bool or type(interval_hours) is not int or not 1 <= interval_hours <= 168
+                or type(daily_limit) is not int or not 1 <= daily_limit <= 24):
+            raise ValueError('Invalid reflection frequency settings')
+        settings = dict(free_enabled=free_enabled, interval_hours=interval_hours, daily_limit=daily_limit)
+        with self.store.transaction() as db:
+            self.store.check_privacy(db)
+            prior = self.reflection_settings()
+            if prior['free_enabled'] != free_enabled or prior['interval_hours'] != interval_hours:
+                next_opportunity = (self.clock() + timedelta(hours=interval_hours)).isoformat() if free_enabled else ''
+                self._meta('reflection_next', next_opportunity)
+            self._meta('reflection_settings', canonical(settings))
+        return settings
 
     def collect(self) -> None:
         # 复用既有可靠事件/截止时间接收，不把规则提议当成用户授权。
@@ -365,7 +404,8 @@ class ProactiveCoordinator:
             return True
         if not self.valid(item):
             with self.store.transaction() as db:
-                db.execute("UPDATE attention SET status='invalidated' WHERE id=?", (item['id'],))
+                db.execute("UPDATE attention SET status='invalidated' WHERE id=? AND status IN ('pending','running') AND refs=?",
+                    (item['id'], item['refs']))
             return True
         selected = [ref for ref in json.loads(item['refs']) if ref['kind'] == 'memory']
         known = {row['id'] for row in selected}
@@ -374,12 +414,13 @@ class ProactiveCoordinator:
             for identity, revision in relevant.revisions if identity not in known)
         known = {row['id'] for row in selected}
         selected.extend(ref for ref in self.app.learning.review_candidates(self.clock()) if ref['id'] not in known)
-        self.freeze_review(identity, selected[:16], attention=item)
         with self.store.transaction() as db:
-            # 用户可能已在上面的检索期间结束此关注，不能将其重新激活。
-            changed = db.execute("UPDATE attention SET status='running' WHERE id=? AND status IN ('pending','running')", (item['id'],))
-            if not changed.rowcount:
+            # 检索期间可能已改期、改题或结束，旧内容不能抢先冻结。
+            current = db.execute('SELECT * FROM attention WHERE id=?', (item['id'],)).fetchone()
+            if current is None or dict(current) != item or current['status'] not in ('pending', 'running'):
                 return True
+            self.freeze_review(identity, selected[:16], attention=item)
+            db.execute("UPDATE attention SET status='running' WHERE id=?", (item['id'],))
         self._enqueue_review(identity)
         return True
 
@@ -392,54 +433,118 @@ class ProactiveCoordinator:
             available = {row['name']: bool(row['enabled']) for row in db.execute('SELECT * FROM proactive_method')}
         for name, trigger in tuple(self.triggers.items()):
             if name != 'fallback' and available.get(name, False):
-                trigger()
+                try:
+                    trigger()
+                    self.trigger_errors.pop(name, None)
+                except AttentionCapacityReached:
+                    continue  # 新机会的容量限制不能挤掉待执行的工作。
+                except Exception as error:
+                    self.trigger_errors[name] = type(error).__name__
+                    continue
         with self.store.transaction() as db:
-            rows = [dict(row) for row in db.execute("SELECT * FROM attention WHERE status='running' LIMIT 32")]
-            for row in rows:
-                task = app.tasks.get(row['task_id'])
-                if task and task.status in {TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED, TaskStatus.NEEDS_REVIEW, TaskStatus.UNCERTAIN}:
-                    retry = task.status == TaskStatus.FAILED and row['attempts'] < 3 and not app.journal.attempts(task.id) and isinstance(task.result, dict) and task.result.get('retryable_model_failure', False)
-                    db.execute('UPDATE attention SET status=?,due_at=? WHERE id=?',
-                        ('pending' if retry else 'done', (now + timedelta(seconds=self.MIN_INTERVAL)).isoformat(), row['id']))
-            db.execute("UPDATE attention SET status='expired' WHERE status='pending' AND expires_at<=?", (now.isoformat(),))
+            settle_runs(self, db, now)
+            db.execute("UPDATE attention SET status='expired' WHERE status='pending' AND repeat_hours IS NULL AND expires_at<=?", (now.isoformat(),))
             methods = {row['name']: bool(row['enabled']) for row in db.execute('SELECT * FROM proactive_method')}
         dispatcher = app._dispatcher.diagnostics()
         if dispatcher['active_task_id'] or dispatcher['pending_operations'] or dispatcher['internal_active']:
             return
-        if methods.get('maintenance', False) and app.config.memory.mode == 'automatic' and app.config.llm.ready and self._maintenance():
+        if not app.config.llm.ready:
             return
-        if methods.get('reflection', False) and app.config.llm.ready and self._think():
-            return
-        if methods.get('fallback', False) and 'fallback' in self.triggers and app.config.memory.mode == 'automatic' and app.config.llm.ready:
-            self.triggers['fallback']()
+        # 轮转优先权。某类积压不能长期阻塞其它类，空队列不占轮次。
+        automatic = app.config.memory.mode == 'automatic'
+        order = ('maintenance', 'reflection', 'fallback', 'chat')
+        cursor = int(self._meta('poll_cursor') or 0)
+        for index in range(len(order)):
+            position = (cursor + index) % len(order)
+            name = order[position]
+            if name == 'chat':
+                used = self._chat(now)
+            elif not methods.get(name, False):
+                continue
+            elif name == 'reflection':
+                used = self._think()
+            elif name == 'maintenance':
+                used = automatic and self._maintenance()
+            elif automatic and 'fallback' in self.triggers:
+                self.triggers['fallback']()
+                used = bool(self._meta('pending_review'))
+            else:
+                continue
+            if used:
+                self._meta('poll_cursor', str((position + 1) % len(order)))
+                return
+
+    def _chat(self, now: datetime) -> bool:
+        app = self.app
         if not self.policy.allowed('chat') or not app.config.llm.ready or self.policy.is_quiet(now):
-            return
+            return False
         last = self._meta('last_chat')
         if last and (now - datetime.fromisoformat(last)).total_seconds() < self.MIN_INTERVAL:
-            return
+            return False
         with self.store.read_connection() as db:
-            row = db.execute("SELECT * FROM attention WHERE status='pending' AND method NOT IN ('maintenance','reflection') AND due_at<=? ORDER BY due_at,id LIMIT 1", (now.isoformat(),)).fetchone()
+            row = db.execute("""SELECT * FROM attention WHERE status='pending'
+                AND method NOT IN ('maintenance','reflection') AND due_at<=?
+                AND NOT EXISTS (SELECT 1 FROM work_checkpoint w JOIN task t ON t.id=w.source_task
+                    WHERE w.attention_id=attention.id AND t.status NOT IN
+                    ('Completed','Failed','Cancelled','Uncertain','NeedsReview'))
+                ORDER BY due_at,id LIMIT 1""", (now.isoformat(),)).fetchone()
         if row is None:
-            return
+            return False
         item = self._refresh_due_sources(dict(row))
         with self.store.read_connection() as db:
             daily = db.execute("SELECT COUNT(*) FROM task_origin o JOIN task t ON t.id=o.task_id WHERE o.kind='proactive' AND t.created_at>=?", ((now-timedelta(days=1)).isoformat(),)).fetchone()[0]
         if daily >= 16:
-            return
+            return False
         if not self.valid(item):
             with self.store.transaction() as db:
-                db.execute("UPDATE attention SET status='invalidated' WHERE id=?", (item['id'],))
-            return
+                db.execute("UPDATE attention SET status='invalidated' WHERE id=? AND status='pending' AND refs=?",
+                    (item['id'], item['refs']))
+            return False
         basis, source_policy = self._source_context(item)
         # 提交、任务来源、关注关联同一事务，唯一 worker 再执行。
         with app._dispatcher.control(), self.store.transaction() as db:
-            current = db.execute('SELECT status FROM attention WHERE id=?', (item['id'],)).fetchone()
-            if current[0] != 'pending':
-                return
-            task = app.submit_proactive(item['goal'], basis, 'attention:' + item['id'] + ':' + str(item['attempts']), use_policy=source_policy)
-            app.journal.set_dependencies(task.id, tuple(ref for ref in json.loads(item['refs']) if ref['kind'] != 'proposal'))
-            db.execute("UPDATE attention SET status='running',task_id=?,attempts=attempts+1 WHERE id=?", (task.id, item['id']))
-            self._meta('last_chat', now.isoformat())
+            current = db.execute('SELECT * FROM attention WHERE id=?', (item['id'],)).fetchone()
+            if current is None or current['status'] != 'pending' or dict(current) != item:
+                return False
+            if self._submit_followup(db, item, basis, source_policy, 'attention') is not None:
+                self._meta('last_chat', now.isoformat())
+                return True
+        return False
+
+    def _submit_followup(self, db: sqlite3.Connection, item: dict[str, Any], basis: str,
+                         use_policy: str, key_prefix: str) -> str | None:
+        from .continuation import ready
+        if not ready(db, item['id']):
+            return None
+        refs = json.loads(item['refs'])
+        # 优先使用直接聊天依据；仅有思考记录时，沿用该次思考关联的会话。
+        task_ids = {ref['id'].rsplit(':', 1)[0] for ref in refs if ref['kind'] == 'dialogue_turn'}
+        task_ids = task_ids or {ref['id'] for ref in refs if ref['kind'] == 'reflection'}
+        destinations = set()
+        for task_id in task_ids:
+            row = db.execute("""SELECT c.id,c.context_epoch,c.archived_at,c.deleted_at,r.epoch
+                FROM turn_ref r JOIN conversation c ON c.id=r.conversation_id WHERE r.task_id=?""", (task_id,)).fetchone()
+            if row is None:  # 命令行的一次性任务等没有持久聊天入口。
+                continue
+            if row['archived_at'] or row['deleted_at'] or row['context_epoch'] != row['epoch']:
+                db.execute("UPDATE attention SET status='invalidated' WHERE id=?", (item['id'],))
+                return None
+            destinations.add((row['id'], row['epoch']))
+        conversation = next(iter(destinations)) if len(destinations) == 1 else None
+        key = key_prefix + ':' + item['id'] + ':' + str(item['attempts'])
+        if item['repeat_hours'] is not None:
+            key += ':' + item['due_at']
+        task = self.app.submit_proactive(item['goal'], basis, key, use_policy=use_policy, conversation=conversation)
+        self.app.journal.set_dependencies(task.id, tuple(ref for ref in refs if ref['kind'] != 'proposal'))
+        anchor = item['due_at']
+        if item['attempts'] and item['task_id']:
+            previous = db.execute("SELECT scheduled_at FROM attention_run WHERE task_id=?", (item['task_id'],)).fetchone()
+            if previous:
+                anchor = previous[0]
+        db.execute("INSERT INTO attention_run(task_id,attention_id,scheduled_at,attempt) VALUES(?,?,?,?)",
+                   (task.id, item['id'], anchor, item['attempts'] + 1))
+        db.execute("UPDATE attention SET status='running',task_id=?,attempts=attempts+1 WHERE id=?", (task.id, item['id']))
+        return task.id
 
     def _source_context(self, item: dict[str, Any]) -> tuple[str, str]:
         sources: list[dict[str, Any]] = []
@@ -476,22 +581,28 @@ class ProactiveCoordinator:
                 value = dict(ref=ref, omitted=True, instruction=False)
             if len(canonical(sources + [value]).encode()) <= 6000:
                 sources.append(value)
-        basis = canonical(dict(reason=item['basis'], sources=sources))
+        schedule = {} if item['repeat_hours'] is None else dict(repeat_hours=item['repeat_hours'],
+            schedule_note='已登记周期。处理当前一轮，程序负责后续周期，无需再次安排同一事项。')
+        basis = canonical(dict(reason=item['basis'], sources=sources, **schedule))
         if len(basis.encode()) > 8192:
-            basis = canonical(dict(reason=item['basis'], source_refs=json.loads(item['refs'])))
+            basis = canonical(dict(reason=item['basis'], source_refs=json.loads(item['refs']), **schedule))
+        if len(basis.encode()) > 8192:
+            basis = canonical(dict(reason=item['basis'], **schedule))
         return basis, policy
 
     def _think(self) -> bool:
         """低频空闲机会与模型安排共用预算，不把通知暂停等同于暂停内部思考。"""
         now = self.clock()
         with self.app._dispatcher.control(), self.store.transaction() as db:
+            settings = self.reflection_settings()
+            interval = timedelta(hours=settings['interval_hours'])
             stamps = [s for s in json.loads(self._meta('reflection_runs') or '[]')
                 if datetime.fromisoformat(s) > now - timedelta(days=1)]
-            if len(stamps) >= 3 or (stamps and now - datetime.fromisoformat(stamps[-1]) < timedelta(hours=1)):
+            if len(stamps) >= settings['daily_limit'] or (stamps and now - datetime.fromisoformat(stamps[-1]) < timedelta(hours=1)):
                 return False
-            due = self._meta('reflection_next')
-            if not due:
-                self._meta('reflection_next', (now + timedelta(hours=4)).isoformat())
+            due = self._meta('reflection_next') if settings['free_enabled'] else ''
+            if settings['free_enabled'] and not due:
+                self._meta('reflection_next', (now + interval).isoformat())
             row = db.execute("SELECT * FROM attention WHERE method='reflection' AND status='pending' AND due_at<=? ORDER BY due_at,id LIMIT 1", (now.isoformat(),)).fetchone()
             if row:
                 item = self._refresh_due_sources(dict(row))
@@ -499,22 +610,22 @@ class ProactiveCoordinator:
                     db.execute("UPDATE attention SET status='invalidated' WHERE id=?", (item['id'],))
                     return False
                 basis, policy = self._source_context(item)
-                goal = item['goal']
-                key = 'reflection:' + item['id'] + ':' + str(item['attempts'])
+                task_id = self._submit_followup(db, item, basis, policy, 'reflection')
+                if task_id is None:
+                    return False
             elif due and now >= datetime.fromisoformat(due):
                 goal = '结合自己的身份、兴趣、相关经历与未完成的思考，自主选择一个值得探索的方向；没有新想法可以安静结束。'
-                basis, policy = canonical(dict(purpose='reflection', opportunity='free', reason='低频自主思考机会，不是用户请求')), 'cloud_allowed'
+                from .topics import reflection_basis
+                basis, policy = reflection_basis(self.app)
                 key = 'reflection:free:' + due
+                task_id = self.app.submit_proactive(goal, basis, key, use_policy=policy).id
             else:
                 return False
             # 预留次数与实际提交同一事务；失败回滚，不在重启后补做全部积压。
-            task = self.app.submit_proactive(goal, basis, key, use_policy=policy)
-            if row:
-                self.app.journal.set_dependencies(task.id, tuple(json.loads(item['refs'])))
-                db.execute("UPDATE attention SET status='running',task_id=?,attempts=attempts+1 WHERE id=? AND status='pending'", (task.id, item['id']))
             self._meta('reflection_runs', canonical(stamps + [now.isoformat()]))
-            self._meta('reflection_next', (now + timedelta(hours=4)).isoformat())
-            self.store.record_event('character_reflection_submitted', task.id)
+            if settings['free_enabled']:
+                self._meta('reflection_next', (now + interval).isoformat())
+            self.store.record_event('character_reflection_submitted', task_id)
             return True
 
     def validate_task(self, task_id: str, refs: Any = ()) -> None:
@@ -527,5 +638,10 @@ class ProactiveCoordinator:
         if self.app._closing or not self.policy.allowed('chat') or self.policy.is_quiet(self.clock()):
             return False
         with self.store.read_connection() as db:
+            destination = db.execute("""SELECT 1 FROM turn_ref r JOIN conversation c ON c.id=r.conversation_id
+                WHERE r.task_id=? AND r.epoch=c.context_epoch AND c.archived_at IS NULL AND c.deleted_at IS NULL""",
+                (task_id,)).fetchone()
+            if destination is None:
+                return False
             row = db.execute('SELECT * FROM attention WHERE task_id=?', (task_id,)).fetchone()
         return row is None or (row['status'] in {'running', 'done'} and self.valid(dict(row)))

@@ -132,7 +132,16 @@ class ChatCoordinator(QObject):
     def refresh_directory(self, more: bool = False) -> None:
         if not self.default_id:
             self._read("default", "conversation_ensure_default", {}, self._default)
-        self._read("directory", "conversation_list", {"cursor": self.directory_cursor if more else None, "limit": 100, "archived": self.archived}, lambda data: self._directory(data, more))
+        archived = self.archived
+
+        def done(data: dict[str, Any]) -> None:
+            if self.archived == archived:
+                self._directory(data, more)
+            else:
+                self.refresh_directory()
+
+        self._read("directory", "conversation_list", {"cursor": self.directory_cursor if more else None, "limit": 100,
+                   "archived": archived}, done)
 
     def _default(self, data: dict[str, Any]) -> None:
         value = data.get("conversation", data)
@@ -143,7 +152,8 @@ class ChatCoordinator(QObject):
 
     def _directory(self, data: dict[str, Any], more: bool) -> None:
         if not more:
-            self.conversations = {key: value for key, value in self.conversations.items() if key == self.default_id}
+            visible = {self.default_id, *self._views.values()}
+            self.conversations = {key: value for key, value in self.conversations.items() if key in visible}
         for item in data.get("items", []):
             identity = str(item.get("id", item.get("conversation_id", "")))
             if identity:
@@ -164,12 +174,23 @@ class ChatCoordinator(QObject):
     def update_conversation(self, identity: str, **changes: Any) -> None:
         item = self.conversations.get(identity)
         if item:
-            self.channel.send("conversation_update", {"id": identity, "expected_revision": item["revision"], **changes}, lambda data: self.refresh_directory(), mutation=True)
+            def done(data: dict[str, Any]) -> None:
+                if data.get("id") == identity and "_error" not in data:
+                    self.conversations[identity] = data
+                    self.conversations_changed.emit()
+                self.refresh_directory()
+
+            self.channel.send("conversation_update", {"id": identity, "expected_revision": item["revision"], **changes}, done, mutation=True)
 
     def remove_conversation(self, identity: str, delete: bool = False) -> None:
         item = self.conversations.get(identity)
         if item:
-            self.channel.send("conversation_delete" if delete else "conversation_clear", {"id": identity, "expected_revision": item["revision"]}, self._cleanup_receipt, mutation=True)
+            def done(data: dict[str, Any]) -> None:
+                if delete and "_error" not in data:
+                    self.conversations.pop(identity, None)
+                self._cleanup_receipt(data)
+
+            self.channel.send("conversation_delete" if delete else "conversation_clear", {"id": identity, "expected_revision": item["revision"]}, done, mutation=True)
 
     def _cleanup_receipt(self, data: dict[str, Any]) -> None:
         if "_error" in data: return
@@ -438,6 +459,9 @@ class ChatCoordinator(QObject):
                 params.update(plan_hash=review.get("plan_hash"), expected_revision=review.get("task_revision"))
             self._task_send(task_id, action, params)
 
+    def review_uncertain(self, task_id: str, verdict: str, evidence: str) -> None:
+        self._task_send(task_id, "review_uncertain", {"task_id": task_id, "verdict": verdict, "evidence": evidence})
+
     def _task_send(self, task_id: str, action: str, params: dict[str, Any]) -> None:
         previous = self.task_commands.get(task_id)
         if previous is None and len(self.task_commands) >= 32:
@@ -470,6 +494,7 @@ class ChatCoordinator(QObject):
             self.task_commands.pop(task_id, None); self.review(task_id); self.task_changed.emit(task_id)
             self.notice.emit("取消请求已受理；已完成的操作不会自动撤销。" if record["action"] == "cancel" else
                              "已拒绝本轮操作，正在继续处理你的请求。" if record["action"] == "reject_tools" else
+                             "已记录核实结果。" if record["action"] == "review_uncertain" else
                              "操作已受理，正在更新状态。")
         else:
             record["at"] = 0

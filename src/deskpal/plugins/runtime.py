@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from typing import Any
+from threading import Lock
 
 from deskpal.workflow.store import WorkflowStore, canonical
 
@@ -138,6 +139,40 @@ class PluginRuntime:
         self._data = {manifest.id: PluginData(store, manifest) for manifest in manifests}
         self._pages: dict[str, PageSpec] = {}
         self._ticks: dict[str, Callable[[], None]] = {}
+        self._hooks: dict[str, dict[str, Callable[[], None]]] = {
+            'start': {}, 'idle': {}, 'tick': self._ticks, 'stop': {}, 'close': {}}
+        self._error_lock = Lock()
+        self._errors: dict[str, str] = {}
+        self._disabled: set[str] = set()
+
+    def register_lifecycle(self, plugin_id: str, **hooks: Callable[[], None]) -> None:
+        self.data(plugin_id)
+        if any(name not in self._hooks or plugin_id in self._hooks[name] or not callable(fn)
+               for name, fn in hooks.items()):
+            raise ValueError('Invalid plugin lifecycle')
+        for name, fn in hooks.items():
+            self._hooks[name][plugin_id] = fn
+
+    def dispatch(self, phase: str) -> None:
+        for plugin_id, callback in tuple(self._hooks[phase].items()):
+            if phase in ('tick', 'idle') and plugin_id in self._disabled:
+                continue
+            key = plugin_id + '.' + phase
+            try:
+                callback()
+            except Exception as error:
+                if phase == 'start':
+                    self._disabled.add(plugin_id)
+                with self._error_lock:
+                    self._errors[key] = type(error).__name__
+            else:
+                with self._error_lock:
+                    self._errors.pop(key, None)
+
+    def diagnostics(self) -> dict[str, str]:
+        with self._error_lock:
+            return dict(self._errors)
+
 
     def register_tick(self, plugin_id: str, tick: Callable[[], None]) -> None:
         """轻量本地检查入口；仅投递工作，不在检查线程调用模型。"""
@@ -151,8 +186,7 @@ class PluginRuntime:
         return bool(self._ticks)
 
     def tick(self) -> None:
-        for tick in self._ticks.values():
-            tick()
+        self.dispatch('tick')
 
     def data(self, plugin_id: str) -> PluginData:
         if not valid_id(plugin_id) or plugin_id not in self._data:

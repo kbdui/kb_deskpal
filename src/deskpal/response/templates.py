@@ -91,6 +91,9 @@ def _output_detail(name: str, output: Any, *, reliable: bool) -> str:
         return _list_detail(output, key, noun) if key else _RECORDED
     if not isinstance(output, dict):
         return _RECORDED
+    if name in {"deepseek_web_search", "web_search"} and isinstance(output.get("sources"), list):
+        count = len(output["sources"])
+        return f"联网搜索找到 {count} 条来源。" if count else "本次搜索未找到可引用的来源。"
     if name == "timer_cancel" and type(output.get("cancelled")) is bool:
         return "计时器已取消。" if output["cancelled"] else "未取消计时器：可能已到期、不存在或已取消。"
     if name == "calendar_delete" and type(output.get("deleted")) is bool:
@@ -253,6 +256,8 @@ def memory_receipt_fallback(requests: Sequence[dict[str, Any]], receipt: dict[st
     status = receipt.get("status")
     if status == "failed":
         return "这次记忆操作没能完成。"
+    if status == "delivery_partial":
+        return "记忆整理已保存，部分后续更新未生效。"
     if status == "delivery_pending":
         return "记忆操作还有后续处理，暂时不能确认全部完成。"
     if status != "completed":
@@ -277,6 +282,25 @@ def terminal_response(status: str, tool_results: Sequence[dict[str, Any]] = ()) 
     prefix = {"waiting": CONFIRMATION_REQUIRED, "cancelled": CANCELLED,
               "failed": FAILED, "uncertain": UNCERTAIN, "needsreview": UNCERTAIN}.get(status.casefold(), "任务结果以下方记录为准。")
     return prefix + ("\n" + tool_response_fallback(tool_results, expression_failed=False) if tool_results else "")
+
+
+def attach_web_sources(reply: str, results: Sequence[dict[str, Any]]) -> str:
+    """Use structured provider citations, since their offsets refer to the JSON envelope."""
+    for result in results:
+        if result.get('tool_name') != 'deepseek_web_search' or result.get('success') is not True:
+            continue
+        output = result.get('output') or {}
+        cited = output.get('cited_urls') or []
+        links = [row for row in output.get('sources', ()) if not cited or row['url'] in cited][:3]
+        if any(row['url'] in reply for row in output.get('sources', ())):
+            return reply
+        lines = [f"- {row.get('title') or '来源'} · {row['url']}" for row in links]
+        if lines:
+            from .protocol import MAX_REPLY_BYTES
+            extended = reply + '\n\n来源\n' + '\n'.join(lines)
+            if len(extended.encode('utf-8')) <= MAX_REPLY_BYTES:
+                return extended
+    return reply
 
 
 def legacy_chat_reply(body: str, stored_response: Any, tool_results: Sequence[dict[str, Any]]) -> str | None:

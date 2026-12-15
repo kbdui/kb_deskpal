@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from shiboken6 import delete, isValid
 
 ASSETS = Path(__file__).parent / "assets" / "studio"
+CHAT_ASSETS = Path(__file__).parents[1] / "presentation" / "assets"
 
 
 @lru_cache(maxsize=1)
@@ -21,10 +22,12 @@ def studio_document() -> str:
     if not channel.open(QIODevice.OpenModeFlag.ReadOnly):
         raise RuntimeError("Qt WebChannel script is unavailable")
     library = bytes(channel.readAll().data()).decode("utf-8")
-    style = (ASSETS / "studio.css").read_text(encoding="utf-8")
+    style = (ASSETS / "studio.css").read_text(encoding="utf-8") + "\n" + (CHAT_ASSETS / "chat-rich.css").read_text(encoding="utf-8")
     shell = (ASSETS / "shell.html").read_text(encoding="utf-8")
     script = (ASSETS / "studio.js").read_text(encoding="utf-8")
     nonce = uuid4().hex
+    rich_scripts = "".join(f'<script nonce="{nonce}">{(CHAT_ASSETS / name).read_text(encoding="utf-8")}</script>'
+                           for name in ("marked.umd.js", "katex.min.js", "chat-rich.js"))
     policy = (
         "default-src 'none'; "
         "style-src 'unsafe-inline'; img-src data:; "
@@ -34,6 +37,7 @@ def studio_document() -> str:
             f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
             f'<title>Deskpal</title><style>{style}</style><body>{shell}'
             f'<script nonce="{nonce}">{library}</script>'
+            f'{rich_scripts}'
             f'<script nonce="{nonce}">{script}</script></body></html>')
 
 

@@ -28,8 +28,9 @@ gui-dev = ["pytest-qt>=4.5,<4.6"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"deskpal.gui" = ["assets/pet/*.png", "assets/pet/*.json", "assets/pet/*.md", "assets/avatars/*.png", "assets/studio/*.html", "assets/studio/*.css", "assets/studio/*.js"]
+"deskpal.gui" = ["assets/*.ico", "assets/pet/*.png", "assets/pet/*.json", "assets/pet/*.md", "assets/avatars/*.png", "assets/studio/*.html", "assets/studio/*.css", "assets/studio/*.js"]
 "deskpal.mobile" = ["assets/*.html", "assets/*.css", "assets/*.js"]
+"deskpal.presentation" = ["assets/*.css", "assets/*.js", "assets/*.LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -3,7 +3,7 @@ const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]));
 const statuses={Created:"排队中",Planning:"正在思考",Running:"正在处理",Waiting:"等待确认",NeedsReview:"需要复核",AwaitingInput:"等待补充",Paused:"已暂停",Completed:"已完成",Failed:"未完成",Cancelled:"已取消",Uncertain:"结果待核实"};
 const active = status=>["Created","Planning","Running","Waiting","AwaitingInput","Paused"].includes(status);
-const actions={confirm:"确认并继续",reject_tools:"拒绝该操作并继续",cancel:"终止整个请求",task_pause:"暂停",task_continue:"继续",task_answer:"补充信息",task_append_requirement:"追加要求"};
+const actions={confirm:"确认并继续",reject_tools:"拒绝该操作并继续",cancel:"终止整个请求",task_pause:"暂停",task_continue:"继续",task_append_requirement:"追加要求"};
 const S={session:null,id:"",directory:[],cursor:null,items:[],epoch:null,privacy:null,timelineRevision:0,older:null,loaded:false,reviews:{},grants:{},busy:false,polling:false,pending:null,target:null,targetChosen:false,generation:0,signature:"",lastSession:0,lastDirectory:0};
 let toastTimer, composing=false;
 const replyTargets=new Map();
@@ -147,11 +147,12 @@ function taskCard(item){
     if(!r)return item.visible?'<div class="task"><span class="task-status">'+esc(statuses[item.task?.status]||"任务记录")+'</span><button data-detail="'+esc(item.task_id)+'">查看任务</button></div>':"";
     if(!item.visible && !active(r.status) && !["Failed","Uncertain","NeedsReview"].includes(r.status))return "";
     const buttons=(r.available_actions || []).filter(action=>actions[action]);
-    if(r.status==='AwaitingInput')buttons.push('task_answer');
     const confirming=buttons.includes("confirm"), high=r.missing_permissions?.high_risk_tools || [];
     const grants=S.grants[item.task_id] || [];
     const completed=r.execution_progress?.completed || [];
-    const statusLabel=r.continuing_after_rejection&&r.confirmation_state==="accepted"?"正在重新判断":statuses[r.status]||r.status;
+    const verdict=r.status==="Uncertain"?r.review_verdict:null;
+    const statusLabel=r.continuing_after_rejection&&r.confirmation_state==="accepted"?"正在重新判断":
+        verdict==="occurred"?"已核实 · 已发生":verdict==="not_occurred"?"已核实 · 未发生":statuses[r.status]||r.status;
     return '<article class="task"><h3>'+esc(r.title || "任务")+'</h3><span class="task-status">'+esc(statusLabel)+'</span>'+
         (completed.length?'<p>已经完成：'+completed.map(step=>esc(step.display_name || step.tool_name)+(step.status==="unchanged"?'（无需修改）':'')).join('、')+'</p>':"")+
         (r.rejected_operations?.length?'<p>此前拒绝的提议（当时未执行）：'+r.rejected_operations.map(step=>esc(step.summary || step.display_name || step.tool_name)).join('、')+'</p>':"")+
@@ -162,16 +163,23 @@ function taskCard(item){
         '<div class="buttons">'+buttons.map(action=>'<button data-task="'+esc(item.task_id)+'" data-action="'+action+'" '+(S.busy || S.pending || confirming&&action==="confirm"&&high.some(tool=>!grants.includes(tool))?"disabled":"")+'>'+(action==="cancel"&&completed.length?"取消后续步骤":actions[action])+'</button>').join("")+
         '<button data-detail="'+esc(item.task_id)+'">执行记录</button></div></article>';
 }
+function fileAttachments(item){
+    if(!item.attachments?.length)return "";
+    return '<div class="chat-attachments">'+item.attachments.map(file=>'<div class="chat-attachment">'+
+        '<span class="chat-attachment-name" title="'+esc(file.path)+'">'+esc(file.name)+'</span>'+
+        '<button type="button" data-copy-file="'+esc(file.path)+'">复制相对路径</button></div>').join("")+'</div>';
+}
 function render(bottom=false){
     const thread=$("#thread"),stick=thread.scrollHeight-thread.clientHeight-thread.scrollTop<100,top=thread.scrollTop;
     const html=S.items.filter(item=>!item.redacted_at).map(item=>{
-        if(item.kind==="system_notice")return '<aside class="task"><h3>系统提示</h3><p>'+esc(item.body)+'</p>'+
+        if(item.kind==="system_notice")return '<aside class="task"><h3>系统提示</h3><p>'+esc(item.body)+'</p>'+fileAttachments(item)+
             (item.has_execution_record?'<button data-detail="'+esc(item.task_id)+'">查看执行记录</button>':"")+'</aside>';
         if(item.kind==="task_card" && item.task?.failure_code==="planning_output_invalid")return "";
         if(item.kind==="task_card")return taskCard(item);
         if(!["user_message","assistant_message"].includes(item.kind)||!item.body)return "";
         const user=item.kind==="user_message", name=S.session.names[user?"user":"assistant"];
-        return '<article class="message '+(user?"user":"assistant")+'"><div class="author">'+(user?esc(name)+avatar(true):avatar(false)+esc(name))+'</div><div class="body">'+esc(item.body)+'</div>'+
+        return '<article class="message '+(user?"user":"assistant")+'"><div class="author">'+(user?esc(name)+avatar(true):avatar(false)+esc(name))+'</div><div class="body">'+
+            (user?esc(item.body):DeskpalRichText.render(item.body))+fileAttachments(item)+'</div>'+
             (item.body_truncated?'<button data-full="'+esc(item.id)+'">继续阅读</button>':"")+'</article>';
     }).join("") || '<div class="empty">想到什么，就说给我听。</div>';
     if(html!==S.signature){$("#messages").innerHTML=html;S.signature=html;thread.scrollTop=bottom||stick?thread.scrollHeight:top;}
@@ -273,20 +281,34 @@ $("#messages").addEventListener("change",event=>{
 });
 $("#messages").addEventListener("click",async event=>{
     const button=event.target.closest("button");if(!button)return;
+    if(button.dataset.copyFile!==undefined){
+        notice(await DeskpalRichText.copy(button.dataset.copyFile)?"已复制相对路径。":"无法复制这条路径。");return;
+    }
+    if(button.dataset.chatCopyCode!==undefined){await copyChatCode(button);return;}
     const {task,action,detail,full}=button.dataset;
     try{
         const generation=S.generation;
         if(detail){const review=await rpc("task",{task_id:detail});if(generation!==S.generation)return;$("#detail-body").innerHTML=(review.attempts||[]).map((attempt,index)=>'<h3>'+esc((index+1)+". "+(attempt.display_name||"工具操作"))+'</h3><p>'+esc(attempt.status==="Succeeded"?"已完成":attempt.status==="Failed"?"未完成":"执行状态待确认")+'</p>'+fields(attempt.result?.output??attempt.result?.error)).join("")||'<p>这项任务还没有工具执行记录。</p>';$("#detail").showModal();}
         if(full){const item=S.items.find(item=>item.id===full);if(!item)return;let offset=0,text="",revision=null;
             for(let page=0;page<16;page++){const data=await rpc("conversation_item",{id:S.id,item_id:full,offset,limit:65536});if(data.redacted_at||revision!==null&&revision!==data.revision)throw new Error("记录已经变化，请重新读取。");revision=data.revision;text+=data.body;offset+=data.body.length;if(!data.has_more)break;}
-            if(generation!==S.generation)return;$("#detail-body").textContent=text;$("#detail").showModal();}
+            if(generation!==S.generation)return;
+            if(item.kind==="assistant_message") $("#detail-body").innerHTML=DeskpalRichText.render(text);
+            else $("#detail-body").textContent=text;
+            $("#detail").showModal();}
         if(action){const r=S.reviews[task];if(!r||(S.pending||S.busy))return;
-            if(action==='task_answer'){selectReplyTarget(task);return;}
             const parameters={task_id:task};
             if(action==="confirm"||action==="reject_tools")Object.assign(parameters,{expected_revision:r.task_revision,plan_hash:r.plan_hash});
             if(action==="confirm")Object.assign(parameters,{ordinary_tools:r.missing_permissions.ordinary_tools,high_risk_tools:(S.grants[task]||[])});
             await perform(action,parameters);}
     }catch(error){errorMessage(error);}
+});
+async function copyChatCode(button){
+    const text=button.closest(".chat-code").querySelector("code").textContent;
+    notice(await DeskpalRichText.copy(text)?"已复制代码。":"无法复制这段代码。");
+}
+$("#detail-body").addEventListener("click",event=>{
+    const button=event.target.closest("[data-chat-copy-code]");
+    if(button)copyChatCode(button);
 });
 $("#pending").addEventListener("click",event=>{if(event.target.id==="retry")retry();if(event.target.id==="discard"&&confirm("只放弃本地重试，不会取消已受理的后台任务。继续？")){S.pending=null;storage(pendingKey(),null);showPending();render();}});
 $("#close-detail").addEventListener("click",()=>$("#detail").close());

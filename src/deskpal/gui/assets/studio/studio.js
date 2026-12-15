@@ -12,6 +12,9 @@ const paths = {
     blocks:'<path d="M4 4h7v7H4zM4 14h7v7H4zM14 14h7v7h-7zM14 6l4-4 4 4-4 4z"/>',
     "settings-2":'<path d="M3 6h9m4 0h5M3 12h3m4 0h11M3 18h11m4 0h3"/><circle cx="14" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
     "chevron-down":'<path d="m6 9 6 6 6-6"/>', "chevron-right":'<path d="m9 6 6 6-6 6"/>',
+    "chevron-left":'<path d="m15 18-6-6 6-6"/>',
+    archive:'<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-9 4h4"/>',
+    ellipsis:'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     "arrow-up":'<path d="M12 19V5m-6 6 6-6 6 6"/>', "arrow-down":'<path d="M12 5v14m-6-6 6 6 6-6"/>',
     "arrow-up-right":'<path d="M7 17 17 7M7 7h10v10"/>',
     "panel-right":'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
@@ -28,7 +31,7 @@ const paths = {
 const icon = name => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (paths[name] || paths.blocks) + '</svg>';
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const attr = esc;
-const settings = {role:"角色与称呼",model:"模型连接",appearance:"桌宠与外观",notifications:"通知",mobile:"手机访问",data:"数据与隐私"};
+const settings = {role:"角色",model:"模型连接",appearance:"桌宠与外观",notifications:"通知",proactive:"主动行为",mobile:"手机访问",data:"数据与隐私"};
 const statusNames = {
     Created:"排队中", Planning:"正在规划", Running:"进行中", Waiting:"待确认",
     NeedsReview:"待复核", AwaitingInput:"待补充", Paused:"已暂停", Completed:"已完成",
@@ -38,16 +41,20 @@ const statusNames = {
     accepted:"已采用", candidate:"待确认", disputed:"待确认"
 };
 const origins = {user_message:"来自聊天", tool_result:"来自执行结果", manual:"手动保存", conversation:"来自聊天", character_reflection:"角色自主思考", plugin_experience:"插件分享的角色经历"};
+const pageSizes = {plans:12, activity:12, memory:12, tools:50};
+const pageRequests = {};
+const pageErrors = {};
 const state = {
-    mode:"main", page:"chat", setting:"role", planTab:"upcoming", memoryTab:"facts", pluginTab:"catalog",
-    planIndex:0, memoryIndex:0, pluginIndex:0, group:"all", offsets:{plans:0,memory:0,tools:0},
+    mode:"main", page:"chat", setting:"role", planTab:"upcoming", activityTab:"pending", memoryTab:"facts", pluginTab:"catalog",
+    planIndex:0, activityId:"", activityCategory:"all", memoryIndex:0, pluginIndex:0, group:"all",
+    offsets:{plans:0,activity:0,memory:0,tools:0},
     query:"", openGroups:new Set(), execution:false, task:"", menu:false, chat:{},
     prefs:{}, images:{}, data:{}, draftCard:null, lifecycle:"Initializing",
     executionWidth:420, executionExpanded:false, executionDetails:new Map()
 };
 const $ = selector => root.querySelector(selector);
-const btn = (text, action, primary=false, symbol="") =>
-    '<button type="button" class="ds-btn '+(primary?"ds-primary":"")+'" data-action="'+attr(action)+'">'+(symbol?icon(symbol):"")+esc(text)+'</button>';
+const btn = (text, action, primary=false, symbol="", disabled=false) =>
+    '<button type="button" class="ds-btn '+(primary?"ds-primary":"")+'" data-action="'+attr(action)+'"'+(disabled?' disabled':'')+'>'+(symbol?icon(symbol):"")+esc(text)+'</button>';
 const tag = (label, tone="accent") => '<span class="ds-pill ds-'+tone+'">'+esc(label)+'</span>';
 const pair = (name,value) => '<div class="ds-meta-pair"><span>'+esc(name)+'</span><span>'+esc(value)+'</span></div>';
 const empty = text => '<div class="ds-empty">'+esc(text)+'</div>';
@@ -81,6 +88,8 @@ let searchTimer;
 let composing=false;
 let queuedRender=null;
 let executionDrag=null;
+let modalReturnFocus=null;
+let managedSession=null;
 const replyTargets = new Map();
 
 function replyTarget() {
@@ -113,17 +122,33 @@ function toast(text) {
     toastTimer = setTimeout(() => { toastBox.hidden = true; }, 4200);
 }
 
-function modal(title,body) {
-    overlay.innerHTML = '<section class="ds-modal" role="dialog" aria-modal="true" aria-label="'+attr(title)+'">'+
+function setSessionMenu(open) {
+    state.menu = open;
+    const menu = $("#ds-session-menu");
+    if (menu) menu.hidden = !open;
+    $(".ds-session-button")?.setAttribute("aria-expanded", String(open));
+}
+
+function modal(title,body,variant="") {
+    const active = document.activeElement;
+    if (overlay.hidden) modalReturnFocus = active?.closest("#ds-session-menu") ? $(".ds-session-button") : active;
+    setSessionMenu(false);
+    overlay.innerHTML = '<section class="ds-modal '+variant+'" role="dialog" aria-modal="true" aria-label="'+attr(title)+'">'+
         '<div class="ds-modal-header"><h2>'+esc(title)+'</h2><button type="button" class="ds-icon" data-action="close-modal" aria-label="关闭">'+icon("x")+'</button></div>'+body+'</section>';
     overlay.hidden = false;
-    overlay.querySelector("input, select, textarea, button")?.focus();
+    $(".ds-layout").inert = true;
+    (overlay.querySelector("[data-modal-focus]") || overlay.querySelector("button"))?.focus();
 }
 
 function closeModal() {
     if(overlay.querySelector(".ds-preview-image")) send("asset-discard");
     overlay.hidden = true;
     overlay.replaceChildren();
+    $(".ds-layout").inert = false;
+    if (modalReturnFocus?.isConnected) modalReturnFocus.focus({preventScroll:true});
+    else if (modalReturnFocus && state.page==="chat") $(".ds-session-button")?.focus({preventScroll:true});
+    modalReturnFocus = null;
+    managedSession = null;
 }
 
 function field(name,label,value="",type="text",extra="") {
@@ -148,24 +173,62 @@ function structured(value,depth=0) {
     }).join("");
 }
 
-function message(who,text,extra="") {
+function message(who,text,extra="",taskId="") {
     const mine = who==="user";
     const head = mine ? esc(sender(who)) + avatar("user") : avatar() + esc(sender(who));
-    return '<div class="ds-message '+(mine?"ds-me":"")+'"><div class="ds-message-head">'+head+
-        '</div><div class="ds-message-text">'+esc(text)+extra+'</div></div>';
+    return '<div class="ds-message '+(mine?"ds-me":"")+'"'+(taskId?' data-message-task="'+attr(taskId)+'"':"")+'><div class="ds-message-head">'+head+
+        '</div><div class="ds-message-text">'+(mine?esc(text):DeskpalRichText.render(text))+extra+'</div></div>';
+}
+
+function fileAttachments(item) {
+    if (!item.attachments?.length) return "";
+    return '<div class="chat-attachments">'+item.attachments.map(file=>{
+        const data = ' data-item="'+attr(item.id)+'" data-attachment="'+attr(file.id)+'"';
+        return '<div class="chat-attachment"><span class="chat-attachment-name" title="'+attr(file.path)+'">'+esc(file.name)+'</span>'+
+            (file.openable?'<button type="button" class="ds-link" data-action="attachment-open"'+data+'>打开文件</button>':"")+
+            '<button type="button" class="ds-link" data-action="attachment-reveal"'+data+'>在文件夹中定位</button></div>';
+    }).join("")+'</div>';
 }
 
 function sessionMenu() {
     const chat = state.chat;
-    const items = (chat.sessions || []).map(row =>
-        '<button type="button" data-session="'+attr(row.id)+'">'+esc(row.title)+
-        (row.id===chat.default?tag("固定"):row.id===chat.id?icon("check"):"")+'</button>').join("");
-    return '<div class="ds-session-wrap"><button type="button" class="ds-session-button" data-action="session-menu" aria-expanded="'+state.menu+'">'+
-        esc(chat.title || "日常聊天")+icon("chevron-down")+'</button><div class="ds-menu" '+(state.menu?"":"hidden")+
-        '>'+items+'<hr>'+ (chat.moreSessions?btn("更多会话","more-sessions"):"")+
-        btn(chat.archived?"当前会话":"归档会话","archived-sessions")+
-        btn("新建专项会话","new-session",false,"plus")+
-        (chat.id && chat.id!==chat.default?btn("管理当前会话","manage-session"):"")+'</div></div>';
+    const archived = !!chat.archived;
+    const rows = (chat.sessions || []).filter(row => !!row.archived===archived);
+    const ordered = [...rows.filter(row=>row.id===chat.default), ...rows.filter(row=>row.id!==chat.default)];
+    const items = ordered.map(row =>
+        '<button type="button" class="ds-session-option" data-session="'+attr(row.id)+'"'+(row.id===chat.id?' aria-current="true"':'')+'>'+
+        '<span class="ds-session-label" title="'+attr(row.title)+'">'+esc(row.title)+'</span>'+
+        (row.id===chat.default?tag("固定"):"")+(row.id===chat.id?icon("check"):"")+'</button>').join("");
+    return '<div class="ds-session-heading"><div class="ds-session-wrap">'+
+        '<button type="button" class="ds-session-button" data-action="session-menu" aria-controls="ds-session-menu" aria-expanded="'+state.menu+'">'+
+        '<span class="ds-session-label" title="'+attr(chat.title || "日常聊天")+'">'+esc(chat.title || "日常聊天")+'</span>'+icon("chevron-down")+'</button>'+
+        '<div class="ds-menu" id="ds-session-menu" '+(state.menu?"":"hidden")+'>'+
+        '<div class="ds-session-menu-header"><span>'+(archived?"已归档会话":"会话")+'</span>'+
+        (archived?"":'<button type="button" class="ds-session-new" data-action="new-session" aria-label="新建专项会话">'+icon("plus")+'新建</button>')+'</div>'+
+        '<div class="ds-session-options">'+(items || (archived?'<p class="ds-session-empty">暂无已归档会话</p>':""))+
+        (chat.moreSessions?'<button type="button" class="ds-session-more" data-action="more-sessions">加载更多会话</button>':"")+'</div>'+
+        '<div class="ds-session-menu-footer"><button type="button" data-action="archived-sessions">'+
+        (archived?icon("chevron-left")+'<span>返回会话列表</span>':icon("archive")+'<span>查看已归档会话</span>'+icon("chevron-right"))+
+        '</button></div></div></div>'+(chat.id && chat.id!==chat.default?
+        '<button type="button" class="ds-icon ds-session-manage" data-action="manage-session" aria-label="管理当前会话" title="管理当前会话">'+icon("ellipsis")+'</button>':"")+'</div>';
+}
+
+function sessionNameForm(rename) {
+    const name = rename ? "rename" : "new-session";
+    return '<form data-form="'+name+'" class="ds-session-form">'+
+        field("title","会话名称",rename?managedSession.title:"","text",'required maxlength="120" data-modal-focus')+
+        '<div class="ds-session-dialog-actions">'+(rename?"":btn("取消","close-modal"))+
+        '<button type="submit" class="ds-btn ds-primary" disabled>'+(rename?"保存名称":"开始聊天")+'</button></div></form>';
+}
+
+function showSessionManagement() {
+    modal("管理专项会话",sessionNameForm(true)+
+        '<div class="ds-session-management"><div class="ds-session-management-row"><p class="ds-muted">'+
+        (managedSession.archived?"恢复后可在会话列表继续聊天。":"归档后保留聊天记录。")+'</p>'+
+        btn(managedSession.archived?"恢复会话":"归档会话","archive-session")+'</div>'+
+        '<div class="ds-session-management-row"><p class="ds-muted">删除后无法恢复聊天记录。</p>'+
+        '<button type="button" class="ds-session-danger-link" data-action="delete-session">删除会话</button></div></div>',
+        "ds-session-dialog");
 }
 
 function composer() {
@@ -182,14 +245,19 @@ function composer() {
 }
 
 const actions = {confirm:"确认并继续",reject_tools:"拒绝该操作并继续",cancel:"终止整个请求",task_pause:"暂停",task_continue:"继续",resume:"继续执行",
-    review_uncertain:"核实结果",task_answer:"补充信息",task_append_requirement:"追加要求"};
+    review_uncertain:"核实结果",task_append_requirement:"追加要求"};
+const reviewOptions = {unknown:"尚无法判断",occurred:"已发生",not_occurred:"未发生"};
+function reviewedStatus(review) {
+    const verdict = review.review_verdict;
+    return review.status==="Uncertain" && (verdict==="occurred" || verdict==="not_occurred") ?
+        "已核实 · "+reviewOptions[verdict] : statusText(review.status);
+}
 function taskCard(id) {
     const item = (state.chat.reviews || {})[id];
     if (!item) return '<div class="ds-task"><p class="ds-muted">正在读取任务状态…</p></div>';
     const {review:r,grants,pending} = item;
     const buttons = (r.available_actions || []).filter(action => actions[action]);
-    if(r.status==="AwaitingInput") buttons.push("task_answer");
-    else if(["Paused","Created","Planning","Running","Waiting"].includes(r.status)) buttons.push("task_append_requirement");
+    if(["Paused","Created","Planning","Running","Waiting"].includes(r.status)) buttons.push("task_append_requirement");
     const high = r.missing_permissions?.high_risk_tools || [];
     const steps = r.steps || [];
     const completed = r.execution_progress?.completed || [];
@@ -210,7 +278,7 @@ function taskCard(id) {
     const operationButtons = buttons.map(action => '<button type="button" class="ds-btn '+(action==="confirm"?"ds-primary":"")+
         '" data-task="'+attr(id)+'" data-task-action="'+action+'" '+(pending || action==="confirm"&&high.some(key=>!grants.includes(key))?"disabled":"")+
         '>'+(action==="cancel"&&completed.length?"取消后续步骤":actions[action])+'</button>').join("");
-    const statusLabel = r.continuing_after_rejection && r.confirmation_state==="accepted" ? "正在重新判断" : statusText(r.status);
+    const statusLabel = r.continuing_after_rejection && r.confirmation_state==="accepted" ? "正在重新判断" : reviewedStatus(r);
     return '<div class="ds-task" data-task-card="'+attr(id)+'"><div class="ds-row ds-between"><h3>'+esc(r.title || "任务")+'</h3>'+tag(statusLabel,confirming?"warn":"accent")+
         '</div>'+completedHtml+rejectedHtml+
         (r.continuing_after_rejection && r.confirmation_state==="accepted"?'<p class="ds-muted">已拒绝本轮操作，正在重新判断下一步。</p>':"")+
@@ -249,6 +317,11 @@ function executionMemory(output,key) {
 function executionOutput(name,result,key,summary) {
     const output=result?.output;
     if(output==null)return "";
+    if((name==="deepseek_web_search" || name==="web_search") && Array.isArray(output.sources))return '<p class="ds-execution-note">'+
+        (output.sources.length?'找到 '+output.sources.length+' 条来源。':'本次搜索未找到可引用的来源。')+'</p>'+
+        '<ol>'+output.sources.map(source=>'<li><strong>'+esc(source.title || source.url)+'</strong>'+
+            '<p class="ds-execution-note">'+esc([source.site_name,source.published_at,source.url].filter(Boolean).join(' · '))+'</p>'+
+            (source.snippet?'<div class="ds-execution-prose">'+esc(source.snippet)+'</div>':"")+'</li>').join("")+'</ol>';
     if(name==="memory_search" && result.success===true && Array.isArray(output.items))return executionMemory(output,key);
     if(name==="reflection_record" && result.success===true && typeof output?.content==="string")return '<h3>'+esc(output.topic || '思考成果')+'</h3>'+
         '<div class="ds-execution-prose">'+esc(output.content)+'</div>'+
@@ -283,7 +356,7 @@ function execution() {
         '<div class="ds-execution-header"><h3>执行记录</h3><div class="ds-row">'+
         '<button type="button" class="ds-btn" data-action="execution-expand">'+(state.executionExpanded?'还原侧栏':'展开查看')+'</button>'+
         '<button type="button" class="ds-icon" data-action="execution" aria-label="关闭执行记录">'+icon("x")+'</button></div></div><div class="ds-execution-body">'+
-        (r ? tag(r.status==='Failed' && reflected?'思考已保存 · 收尾未完成':statusText(r.status),r.status==="Completed"?"success":"accent")+
+        (r ? tag(r.status==='Failed' && reflected?'思考已保存 · 收尾未完成':reviewedStatus(r),r.status==="Completed"?"success":"accent")+
             '<h3 class="ds-execution-task-title">'+esc(title.length>60?title.slice(0,60)+'…':title)+'</h3>'+
             (title.length>60?executionFold('title','查看完整任务','<div class="ds-execution-prose">'+esc(title)+'</div>'):"")+
             (r.status==='Failed' && reflected?'<p class="ds-execution-notice">思考成果已保存；后续处理未正常完成，不代表已整理进长期记忆。</p>':"")+
@@ -320,18 +393,18 @@ function chatPage() {
             const petHint = item.has_execution_record && state.mode==="pet" ?
                 '<p class="ds-muted">执行记录可在主窗口查看。</p>' : "";
             return separator+'<aside class="ds-task ds-chat-notice" data-task-card="'+attr(item.task_id)+'">'+
-                '<h3>系统提示</h3><p>'+esc(item.body)+'</p>'+petHint+record+'</aside>';
+                '<h3>系统提示</h3><p>'+esc(item.body)+'</p>'+fileAttachments(item)+petHint+record+'</aside>';
         }
         const extra = (state.mode==="pet"?[]:chat.events?.[item.task_id] || []).map(scheduleCard).join("");
         const more = item.body_truncated?'<button type="button" class="ds-link" data-message="'+attr(item.id)+'" data-offset="'+attr(item.body_offset || item.body.length)+'">继续阅读</button>':"";
-        return separator+message(item.kind==="user_message" || item.kind==="user"?"user":"assistant",item.body,extra+more);
+        return separator+message(item.kind==="user_message" || item.kind==="user"?"user":"assistant",item.body,fileAttachments(item)+extra+more,item.task_id);
     }).join("");
     const pending = (chat.submissions || []).map(item=>message("user",item.request,
         '<div class="ds-muted">'+esc(item.state)+' <button type="button" class="ds-link" data-retry="'+attr(item.command_id)+'">'+(item.retryable?"使用原命令重试":"核查受理结果")+'</button></div>')).join("");
     const detailButton = state.mode==="pet" ? btn("","expand-chat",false,"arrow-up-right") : btn("执行记录","execution",false,"panel-right");
     return '<header class="ds-header"><div class="ds-row">'+
         (state.mode==="pet"?avatar(): '<button type="button" class="ds-icon" data-action="pet" aria-label="打开桌宠小窗">'+avatar("role",true)+'</button>')+
-        '<div>'+sessionMenu()+(state.mode==="pet"?"":'<div class="ds-muted">'+(chat.id===chat.default?"长期会话":"专项会话")+" · 与 "+esc(sender("assistant"))+'</div>')+
+        '<div class="ds-session-caption">'+sessionMenu()+(state.mode==="pet"?"":'<div class="ds-muted">'+(chat.id===chat.default?"长期会话":"专项会话")+" · 与 "+esc(sender("assistant"))+'</div>')+
         '</div></div><div class="ds-header-actions">'+detailButton+'</div></header>'+
         (state.lifecycle!=="Ready"||!chat.modelReady?'<div class="ds-status">'+esc(state.status || (state.lifecycle==="Ready"?"可浏览本地记录，请在设置中配置聊天模型。":"正在准备工作室…"))+'</div>':"")+
         '<div class="ds-chat-layout"><div class="ds-chat-center"><div class="ds-thread" id="ds-thread">'+
@@ -347,9 +420,20 @@ function listButton(kind,index,selected,title,sub,marker="",symbol="") {
         (marker||icon("chevron-right"))+'</button>';
 }
 
-function pagination(key,items) {
+function pagination(key,result) {
     const offset = state.offsets[key];
-    return offset || items.has_more ? buttonRow((offset?btn("上一页","prev-"+key):"")+(items.has_more?btn("下一页","next-"+key):"")) : "";
+    const pending = pageRequests[key];
+    const failed = pageErrors[key];
+    const count = result.items?.length || 0;
+    if (!count && !offset && !pending && failed===undefined) return "";
+    const page = position => Math.floor(position/pageSizes[key])+1;
+    const status = pending ? '正在加载第 '+page(pending.offset)+' 页…' : failed!==undefined ? '第 '+page(failed)+' 页加载失败' : '本页 '+count+' 条';
+    return '<nav class="ds-pagination" aria-label="列表分页" aria-busy="'+Boolean(pending)+'">'+
+        '<div class="ds-page-status" aria-live="polite"><span>第 '+page(offset)+' 页</span><small>'+esc(status)+'</small></div>'+
+        '<div class="ds-page-actions">'+(failed!==undefined&&!pending?btn("重试","retry-page-"+key)+
+            (failed>0?btn("回到第一页","first-page-"+key):""):"")+
+        btn("上一页","prev-"+key,false,"",!offset||Boolean(pending))+
+        btn("下一页","next-"+key,false,"",!result.has_more||Boolean(pending))+'</div></nav>';
 }
 
 function plansPage() {
@@ -357,22 +441,81 @@ function plansPage() {
     const rows = result.items || [];
     const selected = rows[state.planIndex] || rows[0];
     const isSchedule = state.planTab==="upcoming";
-    const caption = {upcoming:"接下来的几天",ongoing:"需要继续处理",completed:"最近完成"}[state.planTab];
+    const caption = {upcoming:"接下来的安排",ongoing:"需要继续处理",completed:"最近完成的委托"}[state.planTab];
+    const noItems = {upcoming:"近期没有日程或计时器。",ongoing:"没有需要继续处理的任务。",completed:"还没有已完成的委托。"}[state.planTab];
     const title = row => row.title || row.request || row.label || "未命名事项";
     const time = row => friendly(row.start_at || row.due_at || row.updated_at || row.created_at);
     const kind = row => isSchedule ? (row.source==="timer"?"计时器":"日程") : statusText(row.status);
+    const tools = state.planTab==="completed" && selected?.tool_summary?.length ?
+        '<section class="ds-plan-tools"><h3>调用的工具</h3>'+selected.tool_summary.map(tool=>pair(tool.name,tool.calls+" 次")).join("")+'</section>' : "";
     const detail = selected ? tag(kind(selected),state.planTab==="ongoing"?"warn":"accent")+
         '<h2>'+esc(title(selected))+'</h2><p>'+esc(selected.description || selected.note || selected.result?.final_response || "")+'</p>'+
         pair(isSchedule?"时间":"状态",isSchedule?time(selected):statusText(selected.status))+
         (isSchedule&&selected.reminder_at?pair("提醒时间",friendly(selected.reminder_at)):"")+
         (selected.end_at?pair("结束",friendly(selected.end_at)):"")+
+        tools+
         buttonRow(btn(isSchedule?"前往聊天处理":state.planTab==="completed"?"查看来源会话":"前往聊天处理","plan-chat",false,"messages-square")) :
-        empty(result._error?"读取安排失败。":state.loading==="plans"?"正在读取安排…":"这里还没有安排。");
+        empty(pageRequests.plans?"正在读取安排…":pageErrors.plans!==undefined?"读取安排失败。":noItems);
     return header("安排","查看日程和任务进度。需要新增、改期或取消时，在聊天中提出。")+
         '<div class="ds-page-body">'+tabs([["upcoming","即将到来"],["ongoing","进行中的任务"],["completed","已完成"]],"planTab")+
         '<div class="ds-split"><section><div class="ds-section-label">'+caption+'</div><div class="ds-list">'+
         rows.map((row,i)=>listButton("plan",i,row===selected,title(row),time(row),tag(kind(row)),isSchedule?"calendar-days":"check")).join("")+
         '</div>'+pagination("plans",result)+'</section><aside class="ds-detail">'+detail+'</aside></div></div>';
+}
+
+const activityTypes = {chat:"主动联系", reflection:"自主思考", review:"后台复查"};
+const activityStates = {blocked:"等待核实或审查", pending:"待检查", running:"进行中", paused:"已暂停", done:"检查完成", message:"已发消息",
+    quiet:"保持安静", no_message:"已检查 · 未发消息", failed:"未完成", needs_review:"结果待核实", expired:"已过期",
+    invalidated:"来源已失效", ended:"已结束", cancelled:"已取消"};
+const activityConditions = {ready:"可运行", disabled:"已停用", paused:"已暂停", quiet:"免打扰中", model_unavailable:"等待模型就绪"};
+const activityIntents = {chat:"结合近期情况，判断是否值得主动联系你。",
+    reflection:"探索这个主题，之后由角色决定是否分享。",review:"核对相关理解，必要时更新记忆。"};
+
+function activitySelected() {
+    const items=state.data.activity?.items || [];
+    return items.find(item=>item.id===state.activityId) || items[0];
+}
+
+function activityPage() {
+    const result=state.data.activity || {};
+    const items=result.items || [];
+    const selected=activitySelected();
+    const pending=state.activityTab==="pending";
+    const status = item => item.memory_updated ? "已更新记忆" : activityStates[item.status] || "状态待核对";
+    const marker = item => tag(status(item),["failed","needs_review","paused"].includes(item.status)?"warn":"accent");
+    const subtitle = item => [activityTypes[item.category],pending ?
+        item.due_at ? "预计 "+friendly(item.due_at) : item.status==="pending" ? "等待合适时机" : "" :
+        friendly(item.updated_at || item.created_at)].filter(Boolean).join(" · ");
+    const conditions=Object.entries(result.conditions || {}).map(([kind,value]) =>
+        tag(activityTypes[kind]+" · "+(activityConditions[value] || "状态待核对"),value==="ready"?"accent":"warn")).join("");
+    const filters=Object.entries({all:"全部",...activityTypes}).map(([key,label]) =>
+        '<button type="button" class="ds-btn" aria-pressed="'+(key===state.activityCategory)+'" data-activity-category="'+key+'">'+esc(label)+'</button>').join("");
+    const list=items.map((item,index) => listButton("activity",index,item===selected,item.title,subtitle(item),marker(item),
+        ({chat:"messages-square",reflection:"sparkles",review:"book-open"})[item.category])).join("");
+    const detail=selected ? marker(selected)+'<h2>'+esc(selected.title)+'</h2>'+pair("类型",activityTypes[selected.category])+
+        (pending && selected.due_at ? pair("预计检查",longTime(selected.due_at)) : "")+
+        (selected.repeat_hours?pair("周期","每隔 "+selected.repeat_hours+" 小时") : "")+
+        (!pending && selected.updated_at ? pair("最近更新",longTime(selected.updated_at)) : "")+
+        (!pending && !selected.updated_at && selected.created_at ? pair("登记于",longTime(selected.created_at)) : "")+
+        (selected.reason?'<section class="ds-activity-text"><h3>为什么关注</h3><p>'+esc(selected.reason)+'</p></section>':"")+
+        (selected.failure_reason?'<section class="ds-activity-text"><h3>未完成原因</h3><p>'+esc(selected.failure_reason)+'</p></section>':"")+
+        (pending?'<section class="ds-activity-text"><h3>准备做什么</h3><p>'+esc(activityIntents[selected.category])+'</p></section>':"")+
+        (selected.reflection?'<section class="ds-activity-text"><h3>已保存的思考摘要</h3><p>'+esc(selected.reflection)+'</p></section>':"")+
+        (selected.message?.text?'<section class="ds-activity-text"><h3>已发送的消息</h3><p>'+esc(selected.message.text)+'</p></section>':"")+
+        (selected.memory_updated===false?'<p>这次复查没有更新记忆条目。</p>':"")+
+        buttonRow((selected.source?btn("查看来源聊天","activity-source",false,"messages-square"):"")+
+            (selected.message?btn("查看已发消息","activity-message",false,"messages-square"):"")+
+            (selected.stop_status?btn("停止周期跟进","activity-stop"):"")+
+            (selected.adjustable?btn("在聊天中调整","activity-adjust"):"")) : "";
+    const emptyText=pageRequests.activity?"正在读取主动行为…":pageErrors.activity!==undefined?"读取主动行为失败。":
+        pending?"没有符合条件的待处理事项。":"还没有符合条件的近期记录。";
+    return header("主动行为","查看 "+sender("assistant")+" 正在关注的事、下次检查和近期结果。")+
+        '<div class="ds-page-body"><div class="ds-activity-toolbar"><div class="ds-activity-conditions">'+conditions+'</div>'+
+        btn("刷新","refresh-activity",false,"",Boolean(pageRequests.activity))+'</div>'+
+        tabs([["pending","待处理"],["recent","最近记录"]],"activityTab")+
+        '<div class="ds-activity-filters" role="group" aria-label="行为类型">'+filters+'</div>'+
+        '<div class="ds-split"><section><div class="ds-list">'+(list || empty(emptyText))+'</div>'+pagination("activity",result)+
+        '</section>'+(selected?'<aside class="ds-detail ds-activity-detail">'+detail+'</aside>':"")+'</div></div>';
 }
 
 function memoryPage() {
@@ -388,14 +531,35 @@ function memoryPage() {
         pair("来源",origins[selected.source?.origin] || "学习记录")+pair("最近更新",friendly(selected.recorded_at))+
         (state.memoryTab==="buffer" && selected.draft?.archive_after?pair("最晚归档",longTime(selected.draft.archive_after)):"")+
         buttonRow(selected.source?.session_id || selected.draft?.quote || selected.source?.content ? btn("查看交流来源","memory-source",false,"messages-square"):"") :
-        empty(result._error?"读取记忆失败。":state.loading==="memory"?"正在查找…":state.query?"没有匹配的记忆。":"这里还没有记忆。");
+        empty(pageRequests.memory?"正在查找…":pageErrors.memory!==undefined?"读取记忆失败。":state.query?"没有匹配的记忆。":"这里还没有记忆。");
     return header("记忆","浏览事实、偏好和共同经历。需要补充、更正或遗忘时，在聊天中提出。")+
         '<div class="ds-page-body">'+tabs([["facts","事实与偏好"],["episodes","共同经历"],["buffer","待确认的理解"]],"memoryTab")+
         '<div class="ds-split"><section><label class="ds-search">'+icon("search")+'<input id="ds-memory-search" aria-label="查找记忆" placeholder="查找记忆" value="'+attr(state.query)+'"></label>'+
         '<div class="ds-list">'+rows.map((row,i)=>listButton("memory",i,row===selected,title(row),kind+" · "+friendly(row.recorded_at))).join("")+
         '</div>'+pagination("memory",result)+'</section><aside class="ds-detail">'+detail+'</aside></div>'+
-        '<div class="ds-subtle-note">'+(state.memoryTab==="buffer"?"这些理解仍有不确定之处，会随着后续交流继续核对。":"角色的相处方式与成长，可在设置中的「角色与称呼」查看。")+'</div></div>';
+        '<div class="ds-subtle-note">'+(state.memoryTab==="buffer"?"这些理解仍有不确定之处，会随着后续交流继续核对。":"角色的相处方式与成长，可在设置中的「角色」查看。")+'</div></div>';
 }
+function workspacePluginDetails(id) {
+    if (id!=="workspace" && id!=="screen") return "";
+    const workspace = state.data.workspace || {};
+    if (id==="screen") return '<h3>截图保存位置</h3>'+
+        (workspace.active_path?'<p class="ds-workspace-path">'+esc(workspace.active_path)+'</p>':"")+
+        buttonRow(btn("管理工作区","plugin-workspace",false,"folder-open"));
+    if (!workspace.active_path) return '<h3>工作区目录</h3><p class="ds-muted">'+
+        (workspace._error?"暂时无法读取工作区目录。":"正在读取工作区目录…")+'</p>';
+    const change = workspace.saving?'<button type="button" class="ds-btn" disabled>正在保存…</button>':
+        workspace.environment_override?"":btn("更改目录","workspace-pick",true);
+    return '<h3>工作区目录</h3><p class="ds-workspace-path">'+esc(workspace.active_path)+'</p>'+
+        '<p class="ds-muted">各角色共用。文件工具在这里读写文件，截图也保存在这里。</p>'+
+        row("允许自动编辑文件","桌面任务和后台主动任务可以免确认新增、覆盖、移动或删除工作区文件。删除会直接移除文件。",
+            toggle("workspace_auto_edit","允许自动编辑文件",workspace.auto_edit_enabled,
+                workspace.saving || workspace.restart_required || !Number.isInteger(workspace.auto_edit_revision)))+
+        (workspace.restart_required?'<div class="ds-subtle-note">重启 Deskpal 后使用新目录，原文件留在原目录。'+
+            '<p class="ds-workspace-path">'+esc(workspace.configured_path)+'</p></div>':"")+
+        (workspace.environment_override?'<p class="ds-muted">目录由环境设置指定，请在相应配置中更改。</p>':"")+
+        buttonRow(btn("打开文件夹","workspace-open",false,"folder-open")+change);
+}
+
 function pluginPage() {
     const providers = state.data.plugins?.items || [];
     const catalog = state.data.tools?.items || [];
@@ -405,6 +569,7 @@ function pluginPage() {
         '<div class="ds-page-body">'+tabs([["catalog","能力目录"],["providers","插件"]],"pluginTab");
     if (state.pluginTab==="providers") {
         const detail = selected ? tag("内置")+'<h2>'+esc(selected.name)+'</h2><p>'+esc(selected.description)+'</p>'+
+            workspacePluginDetails(selected.id)+
             pair("工具",(selected.tool_ids || []).length+" 项")+
             ((selected.event_sources || []).length?pair("事件源",selected.event_sources.map(event=>typeof event==="string"?event:event.name || event.id).join("、")):"")+
             (selected.page_title?pair("独立页面",selected.page_title):"")+
@@ -427,7 +592,7 @@ function pluginPage() {
     }).join("");
     return top+'<label class="ds-filter">按插件筛选 <select id="ds-plugin-filter" aria-label="按插件筛选">'+option("all","全部插件",state.group==="all")+
         providers.map(row=>option(row.id,row.name,row.id===state.group)).join("")+'</select></label>'+
-        '<div class="ds-tool-list">'+(groups || empty(state.loading==="tools"?"正在读取工具…":"没有符合条件的工具。"))+
+        '<div class="ds-tool-list">'+(groups || empty(pageRequests.tools?"正在读取工具…":pageErrors.tools!==undefined?"读取工具失败。":"没有符合条件的工具。"))+
         '</div>'+pagination("tools",state.data.tools || {})+'</div>';
 }
 
@@ -463,7 +628,7 @@ function mobileAddresses(access) {
 }
 const note = (title,text,marker="") => '<div class="ds-observation"><div class="ds-row ds-between"><h3>'+esc(title)+'</h3>'+
     (marker?tag(marker):"")+'</div><p>'+esc(text)+'</p></div>';
-const toggle = (key,label,checked) => '<input type="checkbox" class="ds-switch" data-preference="'+key+'" aria-label="'+esc(label)+'" '+(checked?"checked":"")+'>';
+const toggle = (key,label,checked,disabled=false) => '<input type="checkbox" class="ds-switch" data-preference="'+key+'" aria-label="'+esc(label)+'"'+(checked?" checked":"")+(disabled?" disabled":"")+'>';
 const control = (key,value,label,type="text") => '<input class="ds-input" data-preference="'+key+'" type="'+type+'" value="'+attr(value)+'" aria-label="'+esc(label)+'">';
 const select = (key,value,choices,label) => '<select data-preference="'+key+'" aria-label="'+esc(label)+'">'+choices.map(([id,title])=>option(id,title,id===value)).join("")+'</select>';
 function imageRow(key,title,description) {
@@ -474,15 +639,80 @@ function imageRow(key,title,description) {
         (state.data.appearance?.[key]?.asset_id?'<button type="button" class="ds-link" data-reset-image="'+key+'">恢复默认</button>':"")+'</div></div>';
 }
 
+function modelConnectionForm() {
+    const model = state.data.model_connection;
+    if (!model || model._error) return empty(model?"无法读取模型连接。":"正在读取模型连接…")+
+        (model?buttonRow(btn("重试","reload-model-connection")):"");
+    const draft = state.connectionDraft || {};
+    const address = '<input class="ds-input ds-model-input" name="base_url" type="url" required maxlength="4096" aria-label="连接地址" value="'+
+        attr(draft.base_url ?? model.base_url)+'"'+(model.address_locked?' readonly':'')+'>';
+    const credential = '<input class="ds-input ds-model-input" name="secret" type="password" autocomplete="new-password" maxlength="1280" aria-label="API 密钥"'+
+        (model.credential_locked?' disabled':model.credential_present?' placeholder="留空保留现有密钥"':'')+'>';
+    const modelName = model.model?"当前模型为 "+model.model:"请填写服务提供的模型名称";
+    const requiresName = model.model?"":row("模型名称",model.model_locked?"由环境配置管理":"首次配置所需",
+        '<input class="ds-input ds-model-input" name="model" aria-label="模型名称" required maxlength="200" value="'+
+        attr(draft.model || "")+'"'+(model.model_locked?' readonly':'')+'>');
+    return '<form data-form="inline-connection"><fieldset class="ds-service-fields"'+
+        (state.lifecycle!=="Ready" || state.settingsFeedback?.busy?' disabled':'')+'>'+group(
+        row("连接地址",model.address_locked?"由环境配置管理":model.model?modelName:"",address)+
+        row("API 密钥",model.credential_locked?"由环境配置管理":model.credential_present?"已配置，换服务地址时请填写新密钥":"保存在本机凭据库",credential)+requiresName)+
+        '<div class="ds-setting-submit"><button class="ds-btn ds-primary" type="submit">保存并应用</button></div></fieldset></form>';
+}
+
+function profileControls() {
+    const profiles = state.data.role_profiles;
+    if (!profiles || profiles._error) return row("当前角色",profiles?"无法读取角色档案。":"正在读取角色档案…",
+        profiles?btn("重试","reload-role-profiles"):"");
+    const choices = (profiles.profiles || []).map(item=>option(item.id,item.name,item.id===profiles.selected_id)).join("");
+    const disabled = state.lifecycle!=="Ready" || state.settingsFeedback?.busy;
+    return row("当前角色","各角色使用独立的聊天和数据",
+        '<div class="ds-profile-controls"><select id="ds-active-role" aria-label="切换角色"'+(disabled?' disabled':'')+'>'+choices+'</select>'+
+        btn("管理角色","role-manage",false,"",disabled)+'</div>');
+}
+
+function roleManager() {
+    const profiles = state.data.role_profiles;
+    if (!profiles?.profiles) return;
+    const selected = profiles.profiles.find(item=>item.id===profiles.selected_id) || profiles.profiles[0];
+    modal("管理角色",(selected?'<label class="ds-field">角色档案<select id="ds-role-manage-target" data-modal-focus>'+profiles.profiles.map(item=>
+        option(item.id,item.name+(item.id===profiles.selected_id?"（当前）":""),item.id===selected.id)).join("")+'</select></label>':"")+
+        buttonRow(btn("新建角色","role-create-form",true,"plus")+(selected?btn("重命名","role-rename-form")+
+        '<button type="button" class="ds-btn" data-action="role-delete-form"'+(selected.id===profiles.selected_id?' disabled title="请先切换到其他角色"':'')+'>删除角色</button>':"")),"ds-session-dialog");
+}
+
+function roleForm(action) {
+    const choices = state.data.role_profiles?.profiles || [];
+    const selected = choices.find(item=>item.id===$("#ds-role-manage-target")?.value);
+    if(action!=="role-create" && !selected) return;
+    const title = {"role-create":"新建角色","role-rename":"重命名角色","role-delete":"删除角色"}[action];
+    const id = '<input type="hidden" name="id" value="'+attr(selected?.id)+'">';
+    const body = action==="role-delete"?'<p class="ds-session-delete-prompt">删除「<strong>'+esc(selected.name)+
+        '</strong>」及其档案数据？</p><label><input type="checkbox" name="confirmed" required data-modal-focus> 确认删除</label>':
+        field("name","角色名称",action==="role-rename"?selected.name:"","text",'required maxlength="120" data-modal-focus');
+    modal(title,form(action,id+body,action==="role-delete"?"删除角色":"保存"),"ds-session-dialog");
+}
+
 function settingsContent() {
     const p = state.prefs;
-    const model = state.data.settings || {};
     const policy = state.data.policy || {};
     const quiet = policy.quiet || {};
     const role = state.data.role || {};
     const card = role.character_card;
     const roleName = sender("assistant");
     switch (state.setting) {
+    case "proactive": {
+        const reflection = state.data.reflection;
+        if (!reflection || reflection._error) return '<h2>主动行为</h2>'+empty(reflection?"读取自主思考设置失败。":"正在读取自主思考设置…")+
+            (reflection?buttonRow(btn("重试","reload-reflection")):"");
+        const prefs = state.reflectionDraft || reflection;
+        const number = (key, label, max) => '<input class="ds-input" type="number" min="1" max="'+max+
+            '" step="1" required name="'+key+'" aria-label="'+esc(label)+'" value="'+attr(prefs[key])+'">';
+        return '<h2>主动行为</h2><form data-form="reflection-settings-save">'+group(
+            row("开启自由思考","空闲时由角色自主选择主题",'<input class="ds-switch" type="checkbox" name="free_enabled" aria-label="开启自由思考"'+(prefs.free_enabled?" checked":"")+'>')+
+            row("自由思考间隔（小时）","从上一次自主思考起算，更改间隔后重新计时",number("interval_hours","自由思考间隔（小时）",168))+
+            row("24 小时内自主思考次数上限","自由思考和已安排的继续思考共用此上限",number("daily_limit","24 小时内自主思考次数上限",24)))+
+            '<div class="ds-detail-footer"><button type="submit" class="ds-btn ds-primary">保存</button></div></form>';
+    }
     case "mobile": {
         const access=state.data.mobile || {}, config=state.mobileDraft || access.configuration || {};
         return '<h2>手机访问</h2>'+group(
@@ -511,8 +741,7 @@ function settingsContent() {
             '<p>若出现 Sakura 的“501 Not Implemented #83”，表示 HTTP 访问被拦截。请检查自动 HTTPS 是否开启并已重启隧道，再使用 https:// 地址访问。</p></details></div>';
     }
     case "role":
-        return '<h2>角色与称呼</h2>'+group(
-            row("当前角色","每个角色拥有独立的聊天与数据",btn(roleName,"profiles",false,"chevron-down"))+
+        return '<h2>角色</h2>'+group(profileControls()+
             row("角色的名字","聊天中显示的称呼",control("character_display_name",roleName,"角色的名字"))+
             row("如何称呼你","你的消息旁显示的名字",control("user_display_name",sender("user"),"如何称呼你")))+
             '<h3>聊天头像</h3>'+group(imageRow("role","角色头像","显示在角色消息和聊天标题旁")+imageRow("user","我的头像","显示在我发送的消息旁"))+
@@ -522,23 +751,21 @@ function settingsContent() {
             note("相处方式",(role.habits || []).map(item=>item.content).filter(Boolean).join("\n") || "还没有形成长期相处习惯。","自动学习")+
             note("当前情绪",role.current_emotion?.description_intensity || "目前没有需要保留的情绪状态。");
     case "model":
-        return '<h2>模型连接</h2>'+group(
-            row("模型运行位置","用于理解、回答和学习",tag(model.execution_location==="local"?"本地模型":"云端服务"))+
-            row("服务商","兼容的模型服务",esc(model.provider==="offline"?"离线演示":"OpenAI 兼容服务"))+
-            row("模型","当前连接使用的模型",esc(model.model || "尚未配置"))+
-            row("API 密钥","保存在本机凭据存储",esc(model.credential_source==="system_vault"?"系统凭据库":model.credential_source==="environment"?"环境变量":"查看连接配置")))+
-            '<details><summary>高级连接选项</summary>'+pair("协议",model.protocol || "")+pair("连接状态",model.llm_ready?"已就绪":"待配置")+'</details>'+
-            buttonRow(btn("编辑连接与密钥","maintenance",true,"arrow-up-right"));
+        return '<h2>模型连接</h2>'+modelConnectionForm();
     case "appearance": {
         const petSlots=[["pet","普通"],["pet_thinking","思考"],["pet_focused","专注"],["pet_pleased","愉悦"],["pet_alert","提示"]];
         const petKey=state.petSlot || "pet";
+        const startup=state.data.startup;
+        const startupNote=!startup?"正在读取 Windows 启动设置…":startup._error?"暂时无法读取 Windows 启动设置":
+            startup.supported?"登录 Windows 后在后台启动，可从系统托盘打开主窗口":"仅在 Windows 桌面应用中可用";
         return '<h2>桌宠与外观</h2>'+group(row("显示桌宠","在桌面显示当前桌宠形象",toggle("pet_visible","显示桌宠",p.pet_visible))+
             row("表情槽位","每次为当前槽位选择一张图片，预览后点击保存应用",'<select id="ds-pet-slot" aria-label="桌宠表情槽位">'+petSlots.map(([id,title])=>option(id,title,id===petKey)).join("")+'</select>')+
             imageRow(petKey,"桌宠形象 · "+petSlots.find(([id])=>id===petKey)[1],"只修改当前角色的这个槽位，与聊天头像独立")+
             row("桌宠大小","调整桌宠的显示比例",'<div class="ds-row"><input type="range" min="60" max="160" value="'+
                 Math.round((p.pet_scale || 1)*100)+'" aria-label="桌宠大小" data-preference="pet_scale"><span id="ds-size-label">'+Math.round((p.pet_scale || 1)*100)+'%</span></div>')+
             row("桌宠对话小窗","单击桌宠即可开始聊天",btn("预览小窗","pet",false,"panel-right")))+
-            group(row("界面主题","默认使用清透浅色",select("theme",p.theme,[["light","清透浅色"],["auto","跟随系统"],["dark","深色"]],"界面主题"))+
+            group(row("开机自启动",startupNote,toggle("start_at_login","开机自启动",startup?.enabled,!startup?.supported))+
+            row("界面主题","默认使用清透浅色",select("theme",p.theme,[["light","清透浅色"],["auto","跟随系统"],["dark","深色"]],"界面主题"))+
             row("内容间距","调整阅读的疏密程度",select("density",p.density,[["comfortable","舒适"],["compact","紧凑"]],"内容间距"))+
             row("桌宠置顶","保持在其他窗口上方",toggle("pet_on_top","桌宠置顶",p.pet_on_top)))+
             '<div class="ds-observation ds-pet-guide"><h3>图片建议与要求</h3>'+
@@ -559,20 +786,24 @@ function settingsContent() {
             note("临时的需要，可以直接聊","“我想专心一会儿，晚点再聊。”\n一次性的要求会在交流中处理。");
     }
     case "data":
+        if (state.lifecycle==="CleanupBlocked") return '<h2>数据与隐私</h2>'+group(
+            row("隐私清理待完成","等待清理完成后可以继续使用应用。",btn("重试清理","cleanup",true)));
         return '<h2>数据与隐私</h2>'+group(
-            row("当前角色的数据","聊天、记忆、人格和安排",btn("导出备份","backup",false,"download"))+
+            row("当前角色的数据","聊天、记忆、人格和安排",btn("导出备份","backup",false,"download",!state.data.role_profiles?.selected_id))+
             row("恢复备份","从已有备份恢复角色数据",btn("选择备份","restore"))+
             row("聊天记录","按会话选择要清理的记录",btn("管理记录","clear-history")))+
-            note("聊天记录与记忆分别管理","清空某个会话时，清除该会话的聊天记录和工作上下文。已经形成的长期记忆，可在记忆页查看，需要遗忘时在聊天中提出。")+
-            '<details><summary>运行维护</summary>'+buttonRow(btn("配置、缓存与数据维护","maintenance")+btn("检查隐私清理","cleanup"))+'</details>';
+            note("聊天记录与记忆分别管理","清空某个会话时，清除该会话的聊天记录和工作上下文。已经形成的长期记忆，可在记忆页查看，需要遗忘时在聊天中提出。");
     }
 }
 
 function settingsPage() {
     const nav = Object.entries(settings).map(([key,label])=>'<button type="button" class="'+(state.setting===key?"active":"")+
         '" data-setting="'+key+'">'+esc(label)+'</button>').join("");
+    const feedback = state.settingsFeedback;
+    const status = feedback?.setting===state.setting && feedback.text?
+        '<p class="ds-settings-feedback '+(feedback.error?"ds-error":"ds-muted")+'" role="status">'+esc(feedback.text)+'</p>':"";
     return header("设置")+'<div class="ds-settings-body"><nav class="ds-setting-nav" aria-label="设置分类">'+
-        nav+'</nav><section class="ds-setting-content">'+settingsContent()+'</section></div>';
+        nav+'</nav><section class="ds-setting-content">'+status+settingsContent()+'</section></div>';
 }
 
 function render(options={}) {
@@ -584,6 +815,8 @@ function render(options={}) {
     const view = {top:thread?.scrollTop || 0, height:thread?.scrollHeight || 0, scroll:main.scrollTop,
         stick:!thread || thread.scrollHeight-thread.clientHeight-thread.scrollTop<96};
     const active = document.activeElement;
+    const secret = state.page==="settings" && state.setting==="model" && state.lifecycle==="Ready" && !state.settingsFeedback?.busy
+        ? main.querySelector('[data-form="inline-connection"] [name="secret"]')?.value : undefined;
     const editable = active && main.contains(active) && active.matches("input, textarea, [data-execution-resize]");
     const focus = editable ? {id:active.id,name:active.name,key:active.dataset.preference,start:active.selectionStart,end:active.selectionEnd,
         scrollTop:active.scrollTop} : null;
@@ -597,7 +830,9 @@ function render(options={}) {
         else button.removeAttribute("aria-current");
     });
     main.innerHTML = ["maintenance","profiles"].includes(state.mode) ? servicePage() :
-        ({chat:chatPage,plans:plansPage,memory:memoryPage,plugins:pluginPage,settings:settingsPage})[state.page]();
+        ({chat:chatPage,plans:plansPage,activity:activityPage,memory:memoryPage,plugins:pluginPage,settings:settingsPage})[state.page]();
+    const credential = main.querySelector('[data-form="inline-connection"] [name="secret"]');
+    if (secret && credential && !credential.disabled) credential.value=secret;
     if (!options.reset && !options.locate) main.scrollTop=view.scroll;
     if (focus && !options.reset) {
         const next = focus.id ? document.getElementById(focus.id) : [...main.querySelectorAll("input, textarea")].find(el=>focus.key?el.dataset.preference===focus.key:focus.name && el.name===focus.name);
@@ -615,7 +850,11 @@ function render(options={}) {
         else updated.scrollTop=view.top;
         updated.addEventListener("scroll",bottom);
         bottom();
-        if (options.locate) [...updated.querySelectorAll("[data-task-card]")].find(row=>row.dataset.taskCard===options.locate)?.scrollIntoView({block:"nearest"});
+        if (options.locate) {
+            const card=[...updated.querySelectorAll("[data-task-card]")].find(row=>row.dataset.taskCard===options.locate);
+            const message=card || [...updated.querySelectorAll("[data-message-task]")].find(row=>row.dataset.messageTask===options.locate);
+            message?.scrollIntoView({block:"nearest"});
+        }
     }
     resizeComposer($( '[data-form="message"] textarea' ));
     const executionBody=$(".ds-execution-body");
@@ -691,34 +930,51 @@ function resizeComposer(input) {
 function readPage() {
     switch(state.page) {
     case "plans": readList("plans"); break;
+    case "activity": readList("activity"); break;
     case "memory": readList("memory"); break;
     case "plugins":
         send("load",{key:"plugins"});
         if(state.pluginTab==="catalog") readList("tools");
+        else send("load",{key:"workspace"});
         break;
     case "settings":
-        send("load",{key:"settings"});
+        if(state.lifecycle!=="Ready") break;
         if(state.setting==="role") send("load",{key:"role"});
+        if(["role","data"].includes(state.setting)) send("load",{key:"role_profiles"});
+        if(state.setting==="model") send("load",{key:"model_connection"});
+        if(state.setting==="appearance") send("load",{key:"startup"});
         if(state.setting==="notifications") send("load",{key:"policy"});
+        if(state.setting==="proactive") send("load",{key:"reflection"});
         if(state.setting==="mobile") send("load",{key:"mobile"});
         break;
     }
 }
 
 let serial = 0;
-const revisions = {};
-function readList(key) {
-    const request = {key, offset:state.offsets[key], request:++serial};
-    revisions[key] = request.request;
+function resetList(key) {
+    delete pageRequests[key];
+    delete pageErrors[key];
+    state.offsets[key]=0;
+    delete state.data[key];
+    if(key==="plans") state.planIndex=0;
+    if(key==="activity") state.activityId="";
+    if(key==="memory") state.memoryIndex=0;
+}
+
+function readList(key, offset=state.offsets[key]) {
+    const request = {key, offset, limit:pageSizes[key], request:++serial};
     if (key==="plans") request.tab=state.planTab;
+    if (key==="activity") {request.tab=state.activityTab; request.category=state.activityCategory;}
     if (key==="memory") { request.tab=state.memoryTab; request.query=state.query; }
     if (key==="tools") request.group=state.group;
-    state.loading=key;
+    pageRequests[key]=request;
+    delete pageErrors[key];
+    render();
     send("load",request);
 }
 
 function navigate(page,setting) {
-    if (state.mode==="pet" || !(["chat","plans","memory","plugins","settings"].includes(page))) return;
+    if (state.mode==="pet" || !(["chat","plans","activity","memory","plugins","settings"].includes(page))) return;
     state.page=page;
     if (settings[setting]) state.setting=setting;
     state.menu=false;
@@ -808,17 +1064,28 @@ function dispatchAction(action) {
     case "mobile-disable": send("mobile",{operation:"mobile_disable"}); return;
     case "close-modal": closeModal(); return;
     case "session-menu":
-        state.menu=!state.menu;
-        $(".ds-menu").hidden=!state.menu;
-        $(".ds-session-button").setAttribute("aria-expanded",String(state.menu));
+        setSessionMenu(!state.menu);
         return;
-    case "new-session": modal("新建专项会话",'<p class="ds-muted">为一件事留一个专门的聊天空间。</p>'+
-        form("new-session",field("title","会话名称","","text",'required maxlength="120"'),"开始聊天")); return;
-    case "manage-session": modal("管理专项会话",form("rename",field("title","会话名称",state.chat.title,"text",'required maxlength="120"'),"保存名称")+
-        buttonRow(btn(state.chat.archived?"恢复会话":"归档会话","archive-session")+btn("删除会话","delete-session"))); return;
-    case "delete-session": modal("删除专项会话",'<p>删除这段会话及其中的聊天记录？</p>'+buttonRow(btn("确认删除","confirm-delete",true))); return;
-    case "archive-session": send("archive-session"); closeModal(); return;
-    case "confirm-delete": send("delete-session"); closeModal(); return;
+    case "new-session": modal("新建专项会话",sessionNameForm(false),"ds-session-dialog"); return;
+    case "manage-session":
+        if (state.chat.id && state.chat.id!==state.chat.default && state.chat.title) {
+            managedSession={id:state.chat.id,title:state.chat.title,archived:!!state.chat.sessionArchived};
+            showSessionManagement();
+        }
+        return;
+    case "back-to-session-management": if(managedSession) showSessionManagement(); return;
+    case "delete-session":
+        if(managedSession) modal("删除专项会话",'<p class="ds-session-delete-prompt">删除「<strong>'+esc(managedSession.title)+
+            '</strong>」及其中的聊天记录？</p><div class="ds-session-dialog-actions">'+
+            '<button type="button" class="ds-btn" data-action="back-to-session-management" data-modal-focus>取消</button>'+
+            '<button type="button" class="ds-btn ds-session-danger" data-action="confirm-delete">确认删除</button></div>',"ds-session-dialog");
+        return;
+    case "archive-session":
+        if(managedSession) send("archive-session",{id:managedSession.id,archived:!managedSession.archived});
+        closeModal(); return;
+    case "confirm-delete":
+        if(managedSession) send("delete-session",{id:managedSession.id});
+        closeModal(); return;
     case "more-sessions": case "archived-sessions": case "older": case "expand-chat": case "pet":
         send(action); return;
     case "bottom":
@@ -836,25 +1103,50 @@ function dispatchAction(action) {
         if(row) send("plan-chat",{id:row.id, tab:state.planTab});
         return;
     }
+    case "activity-source": case "activity-message": case "activity-adjust": case "activity-stop": {
+        const item=activitySelected();
+        if(action==="activity-stop") {
+            if(item?.stop_status) modal("停止周期跟进",'<p>停止安排后续周期，保留已有记录。</p>'+buttonRow(btn("确认停止","activity-confirm-stop",true)));
+            return;
+        }
+        if(item) send(action,{id:item.id});
+        return;
+    }
+    case "activity-confirm-stop": {
+        const item=activitySelected();
+        if(item?.stop_status) {
+            send("activity-stop",{id:item.id});
+        }
+        closeModal();return;
+    }
+    case "refresh-activity":
+        if(!pageRequests.activity) readList("activity");
+        return;
     case "memory-source": {
         const item=memorySelected();
         if(item) modal("交流来源",'<div class="ds-muted">'+esc(friendly(item.source?.created_at || item.recorded_at))+'</div>'+
             '<div style="margin-top:22px">'+message(item.source?.speaker_kind==='character'?'assistant':'user',item.draft?.quote || item.source?.content || "没有保留原文摘录。")+'</div>'+
-            (item.source?.origin==='plugin_experience' && item.source?.channel==='qq'?'<p class="ds-muted">这是角色在 QQ 中的经历概括，不是桌面聊天原文。</p>'+buttonRow(btn("查看 QQ 插件","memory-qq",true)):
+            (item.source?.origin==='plugin_experience' && item.source?.channel==='qq'?'<p class="ds-muted">这是角色在 QQ 中的经历概括，不是桌面聊天原文。</p>':
              item.source?.session_id && !String(item.source.session_id).startsWith('plugin:')?buttonRow(btn("前往会话","memory-chat",true)):""));
         return;
     }
-    case "memory-qq": send("plugin-page",{id:'qq'}); return;
     case "memory-chat": {
         const item=memorySelected();
         if(item) send("memory-chat",{id:item.id});
         return;
     }
     case "plugin-page": {const plugin=providerSelected(); if(plugin) send("plugin-page",{id:plugin.id}); return;}
+    case "workspace-open": case "workspace-pick": send(action); return;
+    case "reload-reflection": send("load",{key:"reflection"}); return;
+    case "plugin-workspace": {
+        const index=(state.data.plugins?.items || []).findIndex(item=>item.id==="workspace");
+        if(index>=0){state.pluginIndex=index;render();}
+        return;
+    }
     case "plugin-tools": {
         const plugin=providerSelected();
         if (plugin) {
-            state.group=plugin.id; state.pluginTab="catalog"; state.offsets.tools=0; state.openGroups.clear(); render(); readList("tools");
+            state.group=plugin.id; state.pluginTab="catalog"; resetList("tools"); state.openGroups.clear(); readList("tools");
         }
         return;
     }
@@ -865,7 +1157,14 @@ function dispatchAction(action) {
     }
     case "reset-card":
         state.draftCard=null; send("role-reverted"); send("load",{key:"role"}); render(); return;
-    case "profiles": case "backup": case "restore": case "maintenance": case "cleanup":
+    case "reload-model-connection": send("load",{key:"model_connection"}); return;
+    case "reload-role-profiles": send("load",{key:"role_profiles"}); return;
+    case "role-manage": roleManager(); return;
+    case "role-create-form": case "role-rename-form": case "role-delete-form":
+        roleForm(action.replace("-form",""));return;
+    case "restore": modal("恢复角色备份",form("restore",
+        field("name","恢复后的角色名称","","text",'required maxlength="120" data-modal-focus'),"选择备份"),"ds-session-dialog");return;
+    case "backup": case "cleanup":
         send(action); return;
     case "asset-save": case "asset-discard":
         overlay.querySelector(".ds-preview-image")?.remove();
@@ -877,11 +1176,15 @@ function dispatchAction(action) {
                 '</select></label><label><input required type="checkbox"> 确认清空所选会话的聊天记录</label>',"清空聊天记录"));
         return;
     default: {
-        const match=/^(prev|next)-(plans|memory|tools)$/.exec(action);
+        const match=/^(prev|next|retry-page|first-page)-(plans|activity|memory|tools)$/.exec(action);
         if (match) {
-            const key=match[2];
-            state.offsets[key]=Math.max(0,state.offsets[key]+(match[1]==="next"?50:-50));
-            readList(key);
+            const [,direction,key]=match;
+            if(pageRequests[key]) return;
+            const offset=state.offsets[key];
+            if(direction==="next" && state.data[key]?.has_more) readList(key,offset+pageSizes[key]);
+            if(direction==="prev" && offset>0) readList(key,Math.max(0,offset-pageSizes[key]));
+            if(direction==="retry-page" && pageErrors[key]!==undefined) readList(key,pageErrors[key]);
+            if(direction==="first-page") readList(key,0);
         } else serviceAction(action);
     }
     }
@@ -889,27 +1192,34 @@ function dispatchAction(action) {
 
 root.addEventListener("click",event=>{
     if (event.target===overlay) { closeModal(); return; }
-    const el=event.target.closest("button");
-    if (!el) {
-        if (state.menu && !event.target.closest(".ds-session-wrap")) {
-            state.menu=false;
-            if ($(".ds-menu")) $(".ds-menu").hidden=true;
-        }
+    const link = event.target.closest(".chat-rich a");
+    if (link) {
+        event.preventDefault();
+        send("open-web-link",{url:link.getAttribute("href")});
         return;
     }
+    if (state.menu && !event.target.closest(".ds-session-wrap")) setSessionMenu(false);
+    const el=event.target.closest("button");
+    if (!el) return;
     const d=el.dataset;
+    if(d.chatCopyCode!==undefined) return send("copy-chat-code",{text:el.closest(".chat-code").querySelector("code").textContent});
+    if(["attachment-open","attachment-reveal"].includes(d.action)) return send(d.action,{item_id:d.item,attachment_id:d.attachment});
     if(d.revokeDevice) return send("mobile",{operation:"mobile_revoke",parameters:{id:d.revokeDevice}});
     if(d.page) return navigate(d.page);
     if(d.setting) return navigate("settings",d.setting);
     if(d.tab) {
         state[d.tab]=d.value;
-        const key={planTab:"plans",memoryTab:"memory",pluginTab:"tools"}[d.tab];
-        state.offsets[key]=0; state.planIndex=state.memoryIndex=0;
-        state.data[key]={};
+        const key={planTab:"plans",activityTab:"activity",memoryTab:"memory",pluginTab:"tools"}[d.tab];
+        if (key==="memory") clearTimeout(searchTimer);
+        resetList(key);
         render({reset:true}); readPage(); return;
     }
-    if(d.session) {state.menu=false; send("session",{id:d.session}); return;}
+    if(d.session) {setSessionMenu(false); send("session",{id:d.session}); return;}
     if(d.plan!==undefined) {state.planIndex=Number(d.plan); render(); return;}
+    if(d.activity!==undefined) {state.activityId=state.data.activity?.items?.[Number(d.activity)]?.id || ""; render(); return;}
+    if(d.activityCategory && state.activityCategory!==d.activityCategory) {
+        state.activityCategory=d.activityCategory; resetList("activity"); readList("activity"); return;
+    }
     if(d.memory!==undefined) {state.memoryIndex=Number(d.memory); render(); return;}
     if(d.provider!==undefined) {state.pluginIndex=Number(d.provider); render(); return;}
     if(d.tool) return send("tool",{id:d.tool});
@@ -920,13 +1230,16 @@ root.addEventListener("click",event=>{
     if(d.image) return send("asset-pick",{key:d.image});
     if(d.resetImage) return send("asset-reset",{key:d.resetImage});
     if(d.taskAction) {
-        if(d.taskAction==='task_answer') {selectReplyTarget(d.task);return;}
-        if(["review_uncertain","task_answer","task_append_requirement"].includes(d.taskAction)) {
+        if(["review_uncertain","task_append_requirement"].includes(d.taskAction)) {
+            const review=state.chat.reviews?.[d.task]?.review;
+            const reviewing=d.taskAction==="review_uncertain";
+            const current=review?.review_verdict || "unknown";
             modal(actions[d.taskAction],form("task-input",'<input name="id" type="hidden" value="'+attr(d.task)+'">'+
                 '<input name="action" type="hidden" value="'+attr(d.taskAction)+'">'+
-                '<input name="revision" type="hidden" value="'+attr(state.chat.reviews?.[d.task]?.review?.task_revision)+'">'+
-                (d.taskAction==="review_uncertain"?'<label class="ds-field">判断<select name="verdict"><option value="unknown">尚无法判断</option><option value="occurred">已发生</option><option value="not_occurred">未发生</option></select></label>':"")+
-                field("text",d.taskAction==="review_uncertain"?"核实依据":"补充内容","","text","required"),"提交"));
+                '<input name="revision" type="hidden" value="'+attr(review?.task_revision)+'">'+
+                (reviewing?'<p class="ds-muted">保存判断后，原任务不会自动重跑。</p><label class="ds-field">判断<select name="verdict">'+
+                    Object.entries(reviewOptions).map(([value,label])=>'<option value="'+value+'" '+(value===current?'selected':'')+'>'+label+'</option>').join("")+
+                    '</select></label>'+field("text","备注（选填）"):field("text","补充内容","","text","required")),reviewing?"保存核实结果":"提交"));
         } else {
             const revision=state.chat.reviews?.[d.task]?.review?.task_revision;
             send("task-action",{id:d.task, action:d.taskAction, revision});
@@ -956,6 +1269,27 @@ root.addEventListener("submit",event=>{
         send("mobile",{operation:"mobile_enable",parameters:{bind:data.bind,port:Number(data.port),public_origin:data.public_origin.trim()}});
         return;
     }
+    if(name==="reflection-settings-save") {
+        send(name,{free_enabled:data.free_enabled==="on",interval_hours:Number(data.interval_hours),daily_limit:Number(data.daily_limit)});
+        return;
+    }
+    if(name==="inline-connection") {
+        form.querySelector('[name="secret"]').value="";
+        send("inline-connection-save",data);
+        return;
+    }
+    if(["role-create","role-rename","role-delete","restore"].includes(name)) {
+        send(name,data);
+        closeModal();
+        return;
+    }
+    if(name==="new-session" || name==="rename") {
+        const title=data.title?.trim();
+        if (!title || (name==="rename" && (!managedSession || title===managedSession.title))) return;
+        send(name,name==="rename"?{title,id:managedSession.id}:{title});
+        closeModal();
+        return;
+    }
     if(name==="message") {
         const {selection,available}=replyTarget();
         if(selection.stale || selection.target===null&&available.length>1) {toast('请先选择要回答的任务，或选择新话题。');return;}
@@ -963,7 +1297,7 @@ root.addEventListener("submit",event=>{
     } else {
         if(name==="task-input") data.revision=Number(data.revision);
         send(name,data);
-        if (["new-session","rename","clear-history","task-input"].includes(name)) closeModal();
+        if (["clear-history","task-input"].includes(name)) closeModal();
         if(name==="save-connection") form.querySelector("[name=secret]").value="";
     }
 });
@@ -987,9 +1321,9 @@ root.addEventListener("keydown",event=>{
             Math.min(max,current+(event.key==='ArrowLeft'?20:-20)));
         return;
     }
-    if(event.key==="Escape") {
-        if(!overlay.hidden) closeModal();
-        else if(state.menu) {state.menu=false; $(".ds-menu").hidden=true;}
+    if(event.key==="Escape"&&!event.isComposing&&event.keyCode!==229) {
+        if(!overlay.hidden) {event.preventDefault(); closeModal();}
+        else if(state.menu) {setSessionMenu(false); $(".ds-session-button")?.focus();}
         else if(state.execution){dispatchAction('execution');}
         else if(state.mode==="pet") send("hide");
     }
@@ -1000,6 +1334,22 @@ root.addEventListener("keydown",event=>{
 });
 root.addEventListener("input",event=>{
     const el=event.target;
+    if (el.matches('[data-form="inline-connection"] [name="base_url"], [data-form="inline-connection"] [name="model"]')) {
+        state.connectionDraft={...state.connectionDraft,[el.name]:el.value};
+        return;
+    }
+    const sessionForm=el.closest(".ds-session-form");
+    if (sessionForm && el.name==="title") {
+        const title=el.value.trim();
+        sessionForm.querySelector('[type="submit"]').disabled=!title || title===managedSession?.title;
+        return;
+    }
+    const reflectionForm=el.closest('form[data-form="reflection-settings-save"]');
+    if(reflectionForm) {
+        const values=Object.fromEntries(new FormData(reflectionForm));
+        state.reflectionDraft={...values,free_enabled:values.free_enabled==="on"};
+        return;
+    }
     const mobileForm=el.closest('form[data-form="mobile-config"]');
     if(mobileForm) state.mobileDraft=Object.fromEntries(new FormData(mobileForm));
     if(el.matches('[data-form="message"] textarea')) {
@@ -1007,8 +1357,8 @@ root.addEventListener("input",event=>{
         state.chat.draft=el.value;
         send("draft",{id:state.chat.id,text:el.value});
     } else if(el.id==="ds-memory-search") {
-        state.query=el.value.slice(0,200); state.offsets.memory=0; state.memoryIndex=0;
-        clearTimeout(searchTimer); searchTimer=setTimeout(()=>readList("memory"),220);
+        state.query=el.value.slice(0,200); resetList("memory");
+        clearTimeout(searchTimer); searchTimer=setTimeout(()=>{if(state.page==="memory") readList("memory");},220);
     } else if(el.id==="ds-character") {
         state.draftCard=el.value; send("role-dirty",{value:true});
     } else if(el.dataset.preference==="pet_scale") {
@@ -1017,6 +1367,19 @@ root.addEventListener("input",event=>{
 });
 root.addEventListener("change",event=>{
     const el=event.target;
+    if(el.id==="ds-active-role") {
+        const selected=state.data.role_profiles?.selected_id;
+        const id=el.value;
+        el.value=selected || "";
+        if(id && id!==selected) send("role-switch",{id});
+        return;
+    }
+    if(el.id==="ds-role-manage-target") {
+        const remove=overlay.querySelector('[data-action="role-delete-form"]');
+        remove.disabled=el.value===state.data.role_profiles?.selected_id;
+        remove.title=remove.disabled?"请先切换到其他角色":"";
+        return;
+    }
     if(el.id==='ds-reply-target'){selectReplyTarget(el.value);return;}
     if(el.id==="ds-pet-slot") {
         state.petSlot=el.value;
@@ -1031,10 +1394,11 @@ root.addEventListener("change",event=>{
     }
     if(el.dataset.grant) send("grant",{id:el.dataset.task, tool:el.dataset.grant, enabled:el.checked,
         revision:state.chat.reviews?.[el.dataset.task]?.review?.task_revision});
-    if(el.dataset.preference) send("preference",{key:el.dataset.preference,value:el.type==="checkbox"?el.checked:el.value});
+    if(el.dataset.preference==="workspace_auto_edit") send("workspace-edit-save",{enabled:el.checked});
+    else if(el.dataset.preference) send("preference",{key:el.dataset.preference,value:el.type==="checkbox"?el.checked:el.value});
     if(el.dataset.option) send("plugin-option",{id:el.dataset.plugin,key:el.dataset.option,value:el.checked,revision:Number(el.dataset.revision)});
     if(el.id==="ds-plugin-filter") {
-        state.group=el.value; state.offsets.tools=0; state.openGroups.clear(); readList("tools");
+        state.group=el.value; resetList("tools"); state.openGroups.clear(); readList("tools");
     }
 });
 root.addEventListener("toggle",event=>{
@@ -1057,17 +1421,25 @@ function receive(kind,data) {
         state.executionWidth=Number.isInteger(state.prefs.execution_width)?Math.max(340,Math.min(720,state.prefs.execution_width)):420;
         render({reset:true}); readPage(); return;
     case "route": navigate(data.page,data.setting); return;
-    case "state": state.lifecycle=data.state; state.status=data.text; render(); return;
+    case "state": {
+        const ready = state.lifecycle!=="Ready" && data.state==="Ready";
+        state.lifecycle=data.state; state.status=data.text;
+        render();
+        if(ready && state.page==="settings") readPage();
+        return;
+    }
     case "clear":
         replyTargets.clear();
-        state.chat={};state.images={};state.data={};state.query="";state.draftCard=null;
+        clearTimeout(searchTimer);
+        Object.keys(pageSizes).forEach(resetList);
+        state.chat={};state.images={};state.data={};state.query="";state.draftCard=null;state.reflectionDraft=null;state.connectionDraft=null;
         state.execution=false;state.task="";state.executionExpanded=false;state.executionDetails.clear();
-        closeModal();render({reset:true});return;
+        setSessionMenu(false);closeModal();render({reset:true});return;
     case "chat": {
         const changed=state.chat.id!==data.id;
         state.chat=data;
         if(changed) {state.execution=false;state.task="";state.executionExpanded=false;state.executionDetails.clear();}
-        if(data.locate) state.menu=false;
+        if(data.locate || changed) setSessionMenu(false);
         render({reset:changed,prepend:data.prepend,locate:data.locate});
         return;
     }
@@ -1086,15 +1458,36 @@ function receive(kind,data) {
         if(state.chat.id===data.id) render();
         return;
     }
-    case "data":
-        if(data.request && revisions[data.key]!==data.request) return;
+    case "data": {
+        const pending=pageRequests[data.key];
+        let pageChanged=false;
+        if(data.request) {
+            if(pending?.request!==data.request) return;
+            delete pageRequests[data.key];
+            if(data.value._error) {
+                pageErrors[data.key]=pending.offset;
+            } else {
+                if(pending.offset>0 && !data.value.items?.length && !data.value.has_more) {
+                    readList(data.key,0);return;
+                }
+                pageChanged=state.offsets[data.key]!==pending.offset;
+                state.offsets[data.key]=pending.offset;
+                if(pageChanged && data.key==="plans") state.planIndex=0;
+                if(pageChanged && data.key==="activity") state.activityId="";
+                if(pageChanged && data.key==="memory") state.memoryIndex=0;
+                state.data[data.key]=data.value;
+            }
+        } else state.data[data.key]=data.value;
         if(data.key==="mobile"&&data.mobileOperation==="mobile_enable"&&!data.value?._error)state.mobileDraft=null;
-        state.data[data.key]=data.value;
-        if(state.loading===data.key) state.loading="";
         if(data.key==="role" && data.saved) state.draftCard=null;
-        if(state.page==="settings" || state.page==="plans"&&data.key==="plans" ||
-            state.page==="memory"&&data.key==="memory" || state.page==="plugins"&&["plugins","tools"].includes(data.key)) render();
+        if(data.key==="reflection" && data.saved) state.reflectionDraft=null;
+        if(state.page==="settings" || state.page==="plans"&&data.key==="plans" || state.page==="activity"&&data.key==="activity" ||
+            state.page==="memory"&&data.key==="memory" || state.page==="plugins"&&["plugins","tools","workspace"].includes(data.key)) {
+            render({reset:pageChanged});
+            if(pageChanged && state.page!=="settings") main.scrollTop=0;
+        }
         return;
+    }
     case "prefs":
         state.prefs=data;
         if(!executionDrag && Number.isInteger(data.execution_width))state.executionWidth=Math.max(340,Math.min(720,data.execution_width));
@@ -1131,6 +1524,8 @@ function receive(kind,data) {
             serviceAction("restore-profile");
         }
         return;
+    case "activity-changed": if(state.page==="activity") readList("activity"); return;
+    case "settings-feedback": state.settingsFeedback=data; if(state.page==="settings") render(); return;
     case "toast": toast(String(data)); return;
     }
 }
@@ -1161,9 +1556,10 @@ function servicePage() {
         body='<h2>角色档案</h2>'+badge+'<div class="ds-list">'+items.map(item=>
             '<button type="button" class="ds-list-item '+(item===selected?"active":"")+'" data-profile="'+attr(item.id)+'"'+disabled+'>'+
             avatar()+'<span class="ds-grow"><h3>'+esc(item.name)+'</h3></span>'+(item.id===snapshot.selected_id?tag("当前选择"):"")+'</button>').join("")+'</div>'+
-            buttonRow((selected?btn("打开角色","open-profile",true)+btn("重命名","rename-profile")+btn("导出备份","backup-profile")+btn("删除档案","delete-profile"):"")+
+            buttonRow((selected?btn("重命名","rename-profile")+btn("导出备份","backup-profile")+btn("删除档案","delete-profile"):"")+
             btn("新建角色","create-profile",false,"plus")+btn("选择备份","restore-profile",false,"download"))+
-            buttonRow(btn("模型连接与维护","service-maintenance")+btn("退出","service-close"));
+            buttonRow((snapshot.selected_id?btn("返回工作室","resume-profile",true):selected?btn("启用档案","activate-profile",true):"")+
+                btn("模型连接与维护","service-maintenance")+btn("退出","service-close"));
     } else if(maintenanceTab==="model") {
         const v=snapshot.values || {};
         const stored=(key,fallback="")=>v[key] ?? fallback;
@@ -1183,7 +1579,7 @@ function servicePage() {
             row("超时秒数","",edit("timeout_seconds",30,"number"))+
             row("表达格式","仅用于记忆操作的回执答复",dropdown("expression_output_format",[["prompt","自然语言正文"],["json_object","原生 JSON"]],"prompt"))+
             row("允许新聊天输入由云服务处理","",dropdown("request_use_default",[["true","允许"],["false","关闭"]],"true"))+
-            row("工作区目录","",edit("workspace_dir"))+row("数据目录","",edit("data_dir"))+
+            row("数据目录","",edit("data_dir"))+
             row("记忆写入","",dropdown("memory_mode",[["automatic","自动学习"],["paused","暂停"]],"automatic"))+
             row("语义检索","",dropdown("embedding_provider",[["disabled","关键词检索"],["fastembed","本地语义检索"]],"disabled"))+
             row("模型缓存目录","",edit("model_cache_dir"))+'</details>'+
@@ -1191,7 +1587,7 @@ function servicePage() {
             '<div class="ds-detail-footer">'+btn("重新读取","service-reload")+btn("测试连接","ask-connection-test")+
             '<button class="ds-btn ds-primary" type="submit"'+(!serviceState.snapshot?" disabled":"")+'>保存连接</button></div></fieldset></form>';
         body='<h2>模型连接</h2>'+badge+(snapshot.issues || []).map(issue=>'<p class="ds-section-note">'+esc(issue.message)+'</p>').join("")+connection+
-            buttonRow(btn(snapshot.llm_ready?"打开工作室":"打开工作室（聊天待配置）","service-start",true)+btn("角色档案","service-profiles"));
+            buttonRow(btn(snapshot.llm_ready?"打开工作室":"打开工作室（聊天待配置）","service-start",true));
     } else if(maintenanceTab==="cache") {
         body='<h2>模型缓存</h2>'+badge+note("本机语义检索","管理当前配置使用的语义检索模型缓存。")+
             buttonRow(btn("读取缓存状态","cache-status")+btn("校验缓存","cache-verify")+btn("准备模型","ask-cache-prepare")+btn("清理缓存","ask-cache-clear"));
@@ -1210,8 +1606,8 @@ function serviceAction(action) {
     }
     const items=serviceState.snapshot?.profiles || [];
     const profile=items.find(row=>row.id===serviceProfile)||items.find(row=>row.id===serviceState.snapshot?.selected_id)||items[0];
-    if(action==="open-profile"||action==="backup-profile") {
-        if(profile) send(action==="open-profile"?"profile-select":"profile-backup",{id:profile.id});
+    if(action==="activate-profile"||action==="backup-profile") {
+        if(profile) send(action==="activate-profile"?"profile-select":"profile-backup",{id:profile.id});
         return;
     }
     const forms={"create-profile":["新建角色","profile-create"],"rename-profile":["重命名角色","profile-rename"],"restore-profile":["导入角色备份","profile-restore"]};

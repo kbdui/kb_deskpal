@@ -212,9 +212,15 @@ def test_uncertain_review_has_parameter_bound_receipt(app_model):
     app.journal.start_step(task.id, 0)
     app.journal.mark_uncertain(task.id, "synthetic interruption")
     facade = DesktopFacade(app)
+    before = facade.execute("task_review", {"task_id": task.id})
+    assert before["review_verdict"] is None
     args = dict(task_id=task.id, command_id="review-result", verdict="not_occurred", evidence="合成核查：操作未发生")
-    assert facade.execute("review_uncertain", args)["accepted"]
-    assert facade.execute("review_uncertain", args)["accepted"]
+    first = facade.execute("review_uncertain", args)
+    assert first["accepted"] and first["revision"] == before["task_revision"] + 1
+    assert facade.execute("review_uncertain", args) == first
+    after = facade.execute("task_review", {"task_id": task.id})
+    assert after["review_verdict"] == "not_occurred"
+    assert after["status"] == "Uncertain"
     assert app.command_status(args["command_id"])["operation"] == "review_uncertain"
     with pytest.raises(ValueError):
         facade.execute("review_uncertain", {**args, "verdict": "occurred"})
@@ -222,6 +228,11 @@ def test_uncertain_review_has_parameter_bound_receipt(app_model):
         assert db.execute("SELECT COUNT(*) FROM audit_outbox WHERE task_id=? AND event='uncertain_reviewed'", (task.id,)).fetchone()[0] == 1
     attempt = app.journal.attempts(task.id)[0]
     assert attempt.status == "Uncertain"
+    cleared_verdict = dict(task_id=task.id, command_id="review-no-note", verdict="unknown")
+    assert facade.execute("review_uncertain", cleared_verdict)["accepted"]
+    assert facade.execute("task_review", {"task_id": task.id})["review_verdict"] == "unknown"
+    with app.store.read_connection() as db:
+        assert db.execute("SELECT review_evidence FROM attempt WHERE id=?", (attempt.id,)).fetchone()[0] is None
 
 
 def test_repeat_of_committed_change_stops_without_requesting_new_approval(app_model):

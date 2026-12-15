@@ -110,7 +110,10 @@ def _terms(text: str) -> set[str]:
 
 
 def _lexical(query: str, content: str) -> float:
-    terms = _terms(query)
+    return _score(query, _terms(query), content)
+
+
+def _score(query: str, terms: set[str], content: str) -> float:
     if not terms:
         return 0.0
     content_terms = _terms(content)
@@ -282,7 +285,15 @@ class MemoryRetriever:
         # Read each snapshot once on the common, already-indexed path. This is
         # query-local data, never a cross-query cache: TTL, deletion and changes
         # made by another connection are observed again on every retrieval.
-        accepted = tuple(item for item in self.repository.list_items() if item.status in (MemoryStatus.ACCEPTED, MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED))
+        terms = _terms(query)
+        def candidates():
+            heads = getattr(self.repository, 'retrieval_heads', None)
+            if heads is not None:
+                match = (lambda content: _score(query, terms, content) >= .25) if self.embedding is None else None
+                return heads(include_profiles=include_profiles, lexical_match=match)
+            return tuple(item for item in self.repository.list_items()
+                         if item.status in (MemoryStatus.ACCEPTED, MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED))
+        accepted = candidates()
         if not include_profiles:
             accepted = tuple(item for item in accepted if not item.draft.profile_key)
         indexed_rows: tuple[tuple[str, int, tuple[float, ...]], ...] = ()
@@ -295,7 +306,7 @@ class MemoryRetriever:
                 if any(_indexable(item, now) and (item.id, item.revision) not in existing for item in accepted):
                     warnings.extend(self.ensure_index() if include_profiles else
                                     self._build_index(only_missing=True, include_profiles=False))
-                    accepted = tuple(item for item in self.repository.list_items() if item.status in (MemoryStatus.ACCEPTED, MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED))
+                    accepted = candidates()
                     if not include_profiles:
                         accepted = tuple(item for item in accepted if not item.draft.profile_key)
                     indexed_rows = self.repository.embeddings(index_manifest)

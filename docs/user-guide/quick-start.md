@@ -7,6 +7,10 @@ python -m pip install -r requirements-gui.txt -c constraints/windows-py312-gui.t
 python -m deskpal.gui
 ```
 
+Windows 上可以双击仓库根目录的 `Deskpal.cmd`。它会使用项目 `.venv`、当前已激活环境、已登记的 Conda `deskpal_env` 或 `PATH` 上的 Python。若环境使用其他名称，可将 `DESKPAL_PYTHON` 设为该环境的 `python.exe` 路径。
+
+在「设置 → 桌宠与外观」可开启「开机自启动」，默认关闭。开启后，Windows 用户登录时会以当前 Python 环境和配置文件在后台启动 Deskpal，主窗口可从系统托盘打开。移动项目或更换 Python 环境后，可关闭再重新开启以更新启动目标。
+
 其他环境需要独立验证依赖兼容性。仅后端可装 requirements.txt；截图和本地语义检索是独立可选分组，不要求首次安装就下载模型。
 
 缺配置时进入向导，也可明确指定新的配置位置：

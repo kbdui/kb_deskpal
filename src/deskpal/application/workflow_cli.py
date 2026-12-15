@@ -87,8 +87,8 @@ def validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         parser.error("Submission requires --text")
     if action == "confirm" and not args.plan_hash:
         parser.error("Cross-process confirmation requires --plan-hash")
-    if action == "review-uncertain" and (not args.verdict or not args.evidence):
-        parser.error("Uncertain review requires --verdict and --evidence")
+    if action == "review-uncertain" and not args.verdict:
+        parser.error("Uncertain review requires --verdict")
     if action == "backup" and not args.backup_path:
         parser.error("Backup requires --backup-path")
     if args.deadline is not None and args.clear_deadline:
@@ -182,7 +182,7 @@ def execute(app: ApplicationService, args: argparse.Namespace) -> Any:
     if action == "cancel":
         return app.cancel_task(args.id)
     if action == "review-uncertain":
-        return app.review_uncertain(args.id, args.verdict, args.evidence)
+        return app.review_uncertain(args.id, args.verdict, args.evidence or "")
     if action == "goals":
         return app.goals.list(status=args.state, limit=args.limit, offset=args.offset)
     if action == "goal":

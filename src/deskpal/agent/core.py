@@ -20,7 +20,7 @@ from deskpal.planner.models import Plan
 from deskpal.planner.output import PlanningOutputError
 from deskpal.planner.ports import Planner
 from deskpal.response.composer import ResponseComposer
-from deskpal.response.templates import memory_receipt_fallback, terminal_response, tool_response_fallback
+from deskpal.response.templates import attach_web_sources, memory_receipt_fallback, terminal_response, tool_response_fallback
 from deskpal.sandbox.errors import PathViolation, PermissionDenied, ToolNotFound
 from deskpal.tasks.models import Task, TaskStatus
 from deskpal.tasks.ports import TaskManager
@@ -107,6 +107,16 @@ class AgentCore:
         self._publication_control: Any = None
         self._feedback: TurnFeedback | None = None
         self._channels: Any = None
+
+    def attach_host(self, *, control: Any, channels: Any, can_publish: Callable[[str], bool],
+                    publication: Callable[[], Any]) -> None:
+        with self._lock:
+            if self._running or self._closed or self._task_control is not None:
+                raise RuntimeError("Cannot replace execution host")
+            self._task_control = control
+            self._channels = channels
+            self._proactive_publication = can_publish
+            self._publication_control = publication
 
     def attach_feedback(self, feedback: TurnFeedback) -> None:
         with self._lock:
@@ -367,11 +377,18 @@ class AgentCore:
                 if self._task_control.checkpoint(task_id, "initial", 0):
                     return AgentResult(task_id, TaskStatus.PAUSED, "任务已暂停。")
                 state = self._task_control.snapshot(task_id)
-                if state['checkpoint'] == 'continue' and self._journal is not None:
+                if state['checkpoint'] in ('continue', 'yield') and self._journal is not None:
                     snapshot = self._journal.get_plan(task_id)
                     if snapshot is None:
                         raise WorkflowBlocked('Missing paused task checkpoint')
                     confirmed_plan = snapshot.plan
+                    if state['checkpoint'] == 'yield':
+                        # 这一组已全部执行，强制下一轮依据账本重新判断，不能回放旧计划。
+                        if len(snapshot.plan.steps) != len(self._journal.attempts(task_id)):
+                            raise WorkflowBlocked('Unexpected unexecuted operations at yield')
+                        confirmed_plan = Plan('根据已有回执继续判断。', snapshot.plan.steps, 'continue')
+                        with self._journal.store.transaction() as db:
+                            db.execute("UPDATE task_control SET checkpoint='continue' WHERE task_id=?", (task_id,))
                     self._task_dependencies[task_id] = snapshot.memory_refs
                     if self._interaction is not None:
                         self._interaction.prepare_continuation(task_id)
@@ -546,19 +563,21 @@ class AgentCore:
                     plan.organize_memory or bool(memory_requests), memory_requests)
 
     def _planning_tools(self, task_id: str) -> tuple[Any, ...]:
-        from .loop import READ_ONLY_TOOLS
-        tools = tuple(spec for spec in self.tools.list_tools()
-                      if spec.name not in {'memory_remember', 'memory_correct', 'memory_forget'})
-        context = self._channels.context(task_id) if self._channels else None
-        if context:
-            runtime = self._channels.runtime(context)
-            from deskpal.tools.models import ToolCall
-            return tuple(spec for spec in tools if runtime.allowed(context, ToolCall(spec.name)))
-        if self._journal and self._journal.origin(task_id)['kind'] == 'proactive':
-            return tuple(spec for spec in tools if spec.name not in {'memory_forget', 'role_update'} and
-                (spec.name in READ_ONLY_TOOLS | {'attention_schedule', 'attention_end', 'reflection_record'} or int(spec.permission_level) > 0))
-        channel_only = self._channels.channel_tools() if self._channels else frozenset()
-        return tuple(spec for spec in tools if spec.name != 'reflection_record' and spec.name not in channel_only)
+        from .capabilities import planning_tools
+        return planning_tools(self, task_id)
+
+    def track_memory(self, task_id: str, refs: Iterable[tuple[str, int]]) -> None:
+        self._task_dependencies[task_id] = tuple(sorted(set(self._task_dependencies.get(task_id, ())).union(refs)))
+
+    def release_memory(self, task_id: str, ids: set[str]) -> None:
+        if task_id in self._task_dependencies:
+            self._task_dependencies[task_id] = tuple(ref for ref in self._task_dependencies[task_id] if ref[0] not in ids)
+
+    def _refresh_web_results(self, task_id: str, results: list[ToolResult]) -> None:
+        if self._journal is not None and not any(item.tool_name == 'deepseek_web_search' for item in results):
+            search = self._journal.web_search_result(task_id)
+            if search is not None:
+                results.append(search)
 
     def _learning_references(self, task_id: str, references: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """在原有规划中提供有界未整理资料，不另起一次判断或据数量自动整理。"""
@@ -599,6 +618,7 @@ class AgentCore:
         response_signals: dict[str, Any] = {}
         phase = "observe"
         try:
+            self._refresh_web_results(task_id, results)
             if confirmed_plan is None:
                 # 新请求先建立任务并审计输入；记忆管理仍由模型规划对应工具。
                 self._event("task_status_changed", task_id, {"previous_status": None, "status": TaskStatus.CREATED.value})
@@ -640,9 +660,12 @@ class AgentCore:
                     initial_references = self._learning_references(task_id, _json_copy(list(prepared.planning_items)) if prepared else [])
                     if self._journal is not None:
                         initial_references.append({"kind": "current_task_amendments", "items": self._journal.consume_amendments(task_id, 0)})
-                    plan = self._plan_copy(contextual(request, memories=memories,
-                        tools=self._planning_tools(task_id), references=initial_references,
-                        llm=self._interaction.calls(task_id, "planning")))
+                    try:
+                        plan = self._plan_copy(contextual(request, memories=memories,
+                            tools=self._planning_tools(task_id), references=initial_references,
+                            llm=self._interaction.calls(task_id, "planning")))
+                    finally:
+                        self._refresh_web_results(task_id, results)
                     recheck = self._interaction.apply_decision(task_id, plan.context)
                     prepared = self._interaction.current_turn(task_id)
                     bundle, memories = prepared.retrieval, prepared.memory_records
@@ -655,10 +678,15 @@ class AgentCore:
                         references = self._learning_references(task_id, _json_copy(list(prepared.planning_items)))
                         if self._journal is not None:
                             references.append({'kind': 'current_task_amendments', 'items': self._journal.consume_amendments(task_id, 0)})
+                        if results:
+                            references.append({'kind': 'server_web_observations', 'results': [_result_data(result) for result in results]})
                         self._event('model_decision_attempt', task_id, {'round': 0, 'attempt': 2, 'observation_count': 0})
-                        plan = self._plan_copy(contextual(request, memories=memories,
-                            tools=self._planning_tools(task_id), references=references,
-                            llm=self._interaction.calls(task_id, 'planning')))
+                        try:
+                            plan = self._plan_copy(contextual(request, memories=memories,
+                                tools=self._planning_tools(task_id), references=references,
+                                llm=self._interaction.calls(task_id, 'planning')))
+                        finally:
+                            self._refresh_web_results(task_id, results)
                 else:
                     if prepared is not None and prepared.planning_items:
                         raise ValueError("This custom planner does not support historical execution context")
@@ -753,18 +781,21 @@ class AgentCore:
                 self._stage(task_id, "Reflect")
                 reports = learning_receipt.get("management") or ()
                 draft_safe = not (any(item["action"] == "forget" for item in plan.memory_requests)
-                    and (learning_receipt.get("status") in {"delivery_pending", "unavailable"}
+                    and (learning_receipt.get("status") in {"delivery_pending", "delivery_partial", "unavailable"}
                          or any(isinstance(item, dict) and item.get("action") == "forget" and item.get("status") == "applied"
                                 for item in reports)))
                 try:
                     self._boundary(task_id)
                     client = self._interaction.calls(task_id, "expression") if self._interaction else self.llm
+                    context_clock = next((item for item in prepared.planning_items
+                        if item.get("kind") == "context_clock"), None) if prepared is not None else None
                     composed = ResponseComposer(client).compose(request=request, draft=response if draft_safe else "",
                         style=prepared.style if prepared is not None else self._companion_style(request, companion_generation, warnings),
                         additional_requirements=self._journal.consumed_amendments(task_id) if self._journal else (),
                         authorization_rejected=bool(self._journal and self._journal.rejected_authorizations(task_id)),
                         memory_management_requested=True, learning_receipt=learning_receipt,
                         tool_results=receipt_facts,
+                        context_clock=context_clock,
                         structured=getattr(client, "supports_json_output", False) is True)
                     self._boundary(task_id)
                     # Only host-generated, bounded protocol paths/codes cross
@@ -824,6 +855,8 @@ class AgentCore:
                     and not self._proactive_publication(task_id)
                 ):
                     response = ''
+                if response and plan.action == 'answer':
+                    response = attach_web_sources(response, facts)
                 payload = {"response": response, "tool_results": list(facts),
                            "warnings": list(warnings), "memory_effects": memory_effects,
                            "final_action": plan.action, "organize_memory": plan.organize_memory,

@@ -15,6 +15,7 @@ from deskpal.tasks.models import utc_now
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.workflow.store import WorkflowStore, canonical
 
+from .attachments import workspace_files
 from .models import ConversationRef, ConversationTurn
 from .runtime import ConversationConflict, MAX_HISTORY_BYTES, MAX_TURNS
 from .summary import validate_summary
@@ -363,6 +364,11 @@ class ConversationRepository:
                     item["task"]["failure_code"] = "planning_output_invalid"
                 plan = conn.execute("SELECT canonical_json FROM immutableplan WHERE task_id=? AND scrubbed=0", (row["task_id"],)).fetchone()
                 has_steps = plan is not None and bool(json.loads(plan[0]).get("steps"))
+                if (plan is not None and body and not row["redacted_at"] and row["kind"] == "assistant_message"
+                        and row["id"] == row["task_id"] + ":assistant_message"):
+                    attachments = workspace_files(conn, row["task_id"])
+                    if attachments:
+                        item["attachments"] = attachments
                 item["visible"] = row["kind"] != "task_card" or (not row["planning_failed"] and (
                     row["status"] in {"Waiting", "NeedsReview", "Uncertain", "Paused", "AwaitingInput"} or has_steps))
                 items.append(item)
@@ -389,6 +395,23 @@ class ConversationRepository:
             return {"id": item_id, "conversation_id": identity, "body": body[offset:offset + limit],
                     "offset": offset, "has_more": len(body) > offset + limit, "revision": row["revision"],
                     "redacted_at": row["redacted_at"], **self._meta(conn)}
+
+    def workspace_attachment(self, identity: str, item_id: str, attachment_id: str) -> tuple[dict[str, Any], str]:
+        if any(not isinstance(value, str) or not 1 <= len(value) <= 240 for value in (item_id, attachment_id)):
+            raise ValueError("Invalid workspace attachment identity")
+        with self.store.read_connection() as conn:
+            self.store.check_privacy(conn)
+            self._row(conn, identity)
+            row = conn.execute(f"""SELECT i.task_id, p.canonical_json FROM conversation_item i
+                JOIN task t ON t.id=i.task_id AND t.scrubbed=0
+                JOIN immutableplan p ON p.task_id=t.id AND p.scrubbed=0
+                WHERE i.id=? AND i.conversation_id=? AND i.kind='assistant_message' AND i.redacted_at IS NULL
+                AND (i.body<>'' OR {_PLANNING_FAILED})""", (item_id, identity)).fetchone()
+            if row is not None:
+                for attachment in workspace_files(conn, row['task_id']):
+                    if attachment['id'] == attachment_id:
+                        return attachment, json.loads(row['canonical_json'])['workspace_dir']
+            raise KeyError(attachment_id)
 
     def task_location(self, identity: str, task_id: str) -> dict[str, Any]:
         """Locate one intact task card without reading or scanning message bodies."""
@@ -434,6 +457,7 @@ class ConversationRepository:
             search_args = tuple(term for term in terms for _ in range(3))
             rows = [dict(row) for row in conn.execute(
                 f"""SELECT r.sequence,r.task_id,COALESCE(u.body,'') AS request,{assistant_text} AS response,
+                          u.created_at AS request_received_at,
                           a.use_policy,c.refs,c.facts,t.revision AS task_revision,
                           COALESCE(u.revision,0) AS user_revision,a.revision AS assistant_revision
                    FROM turn_ref r JOIN conversation_turn c ON c.task_id=r.task_id
@@ -470,7 +494,8 @@ class ConversationRepository:
                 request = user_text(conn, row['task_id'], row['request'])
                 questions = [item['body'] for item in exchanges if item['kind'] == 'assistant_message']
                 response = ''.join('[此前的澄清问题]\n' + question + '\n\n' for question in questions) + row['response']
-                turn = ConversationTurn(row["sequence"], row["task_id"], request, response, refs, row["use_policy"], facts)
+                turn = ConversationTurn(row["sequence"], row["task_id"], request, response, refs, row["use_policy"], facts,
+                                        request_received_at=row["request_received_at"])
                 size = turn.history_bytes + sum(len(fact.encode("utf-8")) for fact in facts)
                 if used + size > MAX_HISTORY_BYTES:
                     if terms:

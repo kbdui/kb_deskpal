@@ -5,14 +5,15 @@ from time import monotonic
 
 from deskpal.agent.models import AgentResult, AuthorizationRequest
 from deskpal.planner.models import Plan
-from deskpal.sandbox.errors import PermissionDenied
+from deskpal.sandbox.errors import PathViolation, PermissionDenied
 from deskpal.tasks.models import TaskStatus
 from deskpal.tools.models import PermissionLevel, ToolContext, ToolResult
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.plugins.execution import ChannelDenied
 
 READ_ONLY_TOOLS = frozenset({"time", "echo", "read_text", "document_search", "document_classify",
-    "calendar_list", "calendar_events", "timer_list", "timer_events", "memory_search", "role_read", "task_list", "notification_status"})
+    "calendar_list", "calendar_events", "timer_list", "timer_events", "memory_search", "role_read", "task_list",
+    "notification_status", "attention_list", "tool_result_page", "topic_list"})
 
 
 def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: Any,
@@ -49,6 +50,8 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
         awaiting_reply = False
         if len(all_calls) > core.max_tool_steps:
             return cast(AgentResult, core._fail(task_id, "任务计划超过工具步骤上限；已完成操作保留，请仅提出尚未完成的要求。", results))
+        if len(group) > 1 and any(call.name == 'work_checkpoint' for call in group):
+            return cast(AgentResult, core._fail(task_id, "阶段续办需要单独登记，本组未执行。", results))
         context = ToolContext(task_id, core.workspace_dir, authorization, high_risk)
         specs = {spec.name: spec for spec in core.tools.list_tools()}
         required: list[str] = []
@@ -106,6 +109,13 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                        else core.tools.execute(call, context))
             except ChannelDenied as error:
                 raw = ToolResult(False, error=str(error))  # 预检查后撤销权限也明确记为未执行。
+            except PermissionDenied:
+                raw = ToolResult(False, error="执行前授权已变化，本次操作未执行。")
+            except PathViolation:
+                error = "路径未通过工作区校验。请使用工作区内的相对路径，避开链接。"
+                if call.name in {"document_search", "document_classify"}:
+                    error += "查询根目录时请省略 path 或填写 .。"
+                raw = ToolResult(False, error=error)
             if not isinstance(raw, ToolResult) or type(raw.success) is not bool:
                 raise ValueError("Invalid tool result")
             result = ToolResult(raw.success, raw.output, raw.error, call.name, call.call_id, raw.outcome)
@@ -132,6 +142,9 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                     str(core.workspace_dir), core._task_dependencies.get(task_id, ()))
                 if control.checkpoint(task_id, "continue", monotonic() - started):
                     return AgentResult(task_id, TaskStatus.PAUSED, "任务已暂停，已完成操作保留。", tuple(results))
+        if (group and control and journal and not channel and journal.origin(task_id)['kind'] == 'proactive'
+                and control.yield_background(task_id, monotonic() - started)):
+            return AgentResult(task_id, TaskStatus.CREATED, "已保存进度，等待继续。")
         additions = journal.consume_amendments(task_id, round_index) if journal else ()
         if core._interaction is not None:
             prepared = core._interaction.current_turn(task_id)
@@ -144,7 +157,12 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
             "completed_operations": [{"tool_name": item.tool_name, "call_id": item.call_id}
                                      for item in results if item.success and item.tool_name not in READ_ONLY_TOOLS]})
         references.append({"kind": "execution_budget", "remaining_tool_steps": core.max_tool_steps - completed,
-            "instruction": "不得超过剩余工具步数；不足时说明未完成部分，不宣称完成。"})
+            "remaining_rounds": max(0, 7 - round_index),
+            "remaining_seconds": max(0, int(180 - elapsed - monotonic() + started)),
+            "instruction": "不得超预算。长任务提前留一步用 work_checkpoint 续办，再结束本轮；无回执只说明剩余部分。"})
+        staged = any(item.success and item.tool_name == 'work_checkpoint' for item in results)
+        if staged:
+            references[-1].update(remaining_tool_steps=0, instruction="阶段续办已登记，只汇报当前阶段和剩余部分，不继续执行。")
         references = core._learning_references(task_id, references)
         contextual = getattr(core.planner, "plan_context", None)
         if not callable(contextual) or core._interaction is None:
@@ -155,13 +173,17 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                         {"round": round_index, "attempt": retry + 1, "observation_count": len(results)})
             try:
                 next_plan = core._plan_copy(contextual(request, memories=memories,
-                    tools=core._planning_tools(task_id), references=references,
+                    tools=() if staged else core._planning_tools(task_id), references=references,
                     llm=core._interaction.calls(task_id, "planning")))
                 break
             except _retry_errors() as error:
                 if retry == 2:
                     raise error
+            finally:
+                core._refresh_web_results(task_id, results)
         core._boundary(task_id)
+        if staged and next_plan.steps:
+            return cast(AgentResult, core._fail(task_id, "登记续办后仍提出额外操作，已停止后续执行。", results))
         if len(all_calls) + len(next_plan.steps) > core.max_tool_steps:
             # Never persist an over-budget plan as though user confirmation
             # could make it executable on this task or after a restart.

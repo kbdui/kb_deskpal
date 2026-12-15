@@ -3,19 +3,19 @@
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from dataclasses import replace
 from hashlib import sha256
 import json
 from threading import RLock
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from deskpal.agent.context import PreparedTurn
 from deskpal.agent.ports import CompanionPort
 from deskpal.companion.understanding import parse_understanding
 from deskpal.companion.errors import CompanionValidationError
-from deskpal.llm.context import role_aliases
+from deskpal.llm.context import clock_view, role_aliases
 from deskpal.companion.repository import encode
 from deskpal.conversation.runtime import ConversationConflict, ConversationRuntime
 from deskpal.llm.calls import ModelCallGateway
@@ -53,7 +53,7 @@ class InteractionCoordinator:
         self.persistence, self.privacy, self.conversations = persistence, privacy, conversations
         self.tasks, self.memory, self.companion = tasks, memory, companion
         self.profile_id, self.runtime_id = profile_id, uuid4().hex
-        self.timezone_name = timezone_name
+        self._zone = ZoneInfo(timezone_name)
         # 出站边界：旧来源仍有限制，新业务不再询问五类云端许可。
         self.allow_restricted = not cloud
         evaluator = getattr(memory, "evaluation_provider", None)
@@ -65,6 +65,16 @@ class InteractionCoordinator:
 
     def source_policy(self, task_id: str) -> str:
         return self.tasks.task_use_policy(task_id)
+
+    def _clock_context(self, task_id: str, origin: str) -> dict[str, Any]:
+        clock = {"kind": "context_clock", "timezone": self._zone.key}
+        task = self.tasks.get(task_id) if origin == "user" else None
+        if task is not None:
+            clock["request_received_at"] = task.created_at.astimezone(self._zone).isoformat(timespec="minutes")
+        return clock_view(clock)
+
+    def has_turn(self, task_id: str) -> bool:
+        return task_id in self._prepared
 
     def current_turn(self, task_id: str) -> PreparedTurn:
         self.check(task_id)
@@ -238,7 +248,7 @@ class InteractionCoordinator:
         extra: set[tuple[str, str, int]] = set()
         if not identity.startswith('single:'):
             frozen = self.conversations.freeze(identity, epoch, 2 ** 63 - 1,
-                cloud=not self.allow_restricted, history_allowed=True)
+                cloud=not self.allow_restricted, history_allowed=True, zone=self._zone)
             items = tuple(item for item in items if item.get('kind') in {'role_context', 'task_origin', 'context_decision_applied', 'context_clock'}) + tuple(frozen['planning_items'])
             summary = self.conversations.repository.context_summary(identity, epoch,
                 allow_restricted=self.allow_restricted) if self.conversations.repository else None
@@ -282,7 +292,8 @@ class InteractionCoordinator:
         warnings: list[str] = list(bundle.warnings)
         planning: list[Mapping[str, Any]] = []
         if saved is not None:
-            planning = list(saved["items"])
+            planning = [item for item in saved["items"] if item.get("kind") != "context_clock"]
+            planning.append(self._clock_context(task_id, origin["kind"]))
             original = next((item.get("data") for item in planning if item.get("kind") == "role_context"), None)
             if original is None or original.get("role_id") != role["role_id"] or original.get("revision") != role["revision"]:
                 raise WorkflowBlocked("角色或有效要求已变化，请重新发起请求。")
@@ -298,7 +309,7 @@ class InteractionCoordinator:
             if persistent:
                 assert repository is not None
                 frozen = self.conversations.freeze(identity, epoch, sequence,
-                    cloud=not self.allow_restricted, history_allowed=True)
+                    cloud=not self.allow_restricted, history_allowed=True, zone=self._zone)
                 history = tuple(frozen["history"])
                 planning.extend(frozen["planning_items"])
                 warnings.extend(frozen["warnings"])
@@ -347,8 +358,7 @@ class InteractionCoordinator:
             bundle = self.retrieve(request)
             guard()
             warnings.extend(bundle.warnings)
-            planning.append({'kind': 'context_clock', 'now': datetime.now(timezone.utc).isoformat(),
-                             'timezone': self.timezone_name})
+            planning.append(self._clock_context(task_id, origin["kind"]))
             planning.insert(0, {"kind": "role_context", "data": role, "authority": "character_and_scoped_communication_only"})
             planning.insert(1, {"kind": "task_origin", "data": origin,
                 "instruction": False, "grants_permission": False})
@@ -421,8 +431,12 @@ class InteractionCoordinator:
         self.persistence.check(task_id, "expression" if expression else "planning")
 
     def calls(self, task_id: str, purpose: str) -> LLMProvider:
-        return self.gateway.bind(task_id, purpose,
-            guard=lambda: self.check(task_id, expression=purpose == "expression"))
+        journal = self.privacy.journal
+        record = (lambda result: journal.record_web_search(task_id, result)) if (
+            purpose == 'planning' and journal.web_search_result(task_id) is None
+        ) else None
+        return self.gateway.bind(task_id, purpose, guard=lambda: self.check(task_id, expression=purpose == "expression"),
+                                 record_web_search=record)
 
     @contextmanager
     def publication(self, task_id: str) -> Iterator[None]:

@@ -24,7 +24,7 @@ def migrate_schema_4(conn: sqlite3.Connection) -> None:
     validate(conn)
 
 
-def validate(conn: sqlite3.Connection) -> None:
+def validate(conn: sqlite3.Connection, *, attention_extensions: frozenset[str] = frozenset()) -> None:
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not REQUIRED <= tables or conn.execute('PRAGMA foreign_key_check').fetchone():
         raise ValueError('Incomplete P5 workflow schema')
@@ -33,7 +33,7 @@ def validate(conn: sqlite3.Connection) -> None:
         'task_control_receipt': {'command_id','fingerprint','task_id','operation'},
         'notification_policy': {'kind','paused','until_at','revision'},
         'notification_policy_receipt': {'command_id','fingerprint'},
-        'attention': {'id','source_key','method','goal','basis','refs','due_at','expires_at','status','attempts','task_id','created_at'},
+        'attention': {'id','source_key','method','goal','basis','refs','due_at','expires_at','status','attempts','task_id','created_at'} | attention_extensions,
         'proactive_method': {'name','enabled'}, 'proactive_meta': {'key','value'},
     }
     for name, expected in columns.items():

@@ -305,6 +305,34 @@ class SetupService:
         return self._save(values, expected_revision=expected_revision, repair=False,
                           credential_secret=credential_secret, credential_action=credential_action)
 
+    def workspace_status(self, active: Path) -> dict[str, Any]:
+        content, revision = self._read()
+        try:
+            section, key, default, env_key = FIELDS["workspace_dir"]
+            values = tomllib.loads(content.decode("utf-8")).get(section, {})
+            if not isinstance(values, dict):
+                raise MaintenanceError("invalid_config")
+            env = self._environment()
+            value = env.get(env_key, values.get(key, default))
+            if not isinstance(value, str) or not value.strip():
+                raise MaintenanceError("invalid_config")
+            self._validate_values({"workspace_dir": value})
+            path = Path(value).expanduser()
+            configured = (path if path.is_absolute() else self.config_path.parent / path).resolve()
+        except (UnicodeError, ValueError):
+            raise MaintenanceError("invalid_config") from None
+        return {"active_path": str(active), "configured_path": str(configured), "revision": revision,
+                "restart_required": configured != active, "environment_override": env_key in env}
+
+    def save_workspace(self, path: str, *, expected_revision: str, active: Path) -> dict[str, Any]:
+        values = {"workspace_dir": path}
+        self._validate_values(values)
+        if not Path(path).is_absolute() or not Path(path).is_dir():
+            raise MaintenanceError("unsafe_path")
+        self._save(values, expected_revision=expected_revision, repair=False, credential_secret=None,
+                   credential_action="keep", deferred_workspace=True)
+        return self.workspace_status(active)
+
     def repair(self, values: Mapping[str, Any], *, expected_revision: str | None,
                confirm: bool, credential_secret: str | None = None, credential_action: str = "keep") -> dict[str, Any]:
         if confirm is not True:
@@ -313,7 +341,8 @@ class SetupService:
                           credential_secret=credential_secret, credential_action=credential_action)
 
     def _save(self, values: Mapping[str, Any], *, expected_revision: str | None,
-              repair: bool, credential_secret: str | None, credential_action: str) -> dict[str, Any]:
+              repair: bool, credential_secret: str | None, credential_action: str,
+              deferred_workspace: bool = False) -> dict[str, Any]:
         new_ref = None
         stage: Path | None = None
         published = False
@@ -353,13 +382,14 @@ class SetupService:
                     old_raw = {}
                     old_readable = False
                 edited = dict(values)
-                if revision == "missing" and edited.get("provider", "openai") != "offline":
+                if not deferred_workspace and revision == "missing" and edited.get("provider", "openai") != "offline":
                     edited.setdefault("credential_mode", "system_vault")
                 old_llm = old_raw.get("llm", {})
                 if not isinstance(old_llm, dict):
                     old_llm = {}
                 old_ref = str(old_llm.get("credential_ref", ""))
-                pending_references = self._cleanup_references()
+                if not deferred_workspace:
+                    pending_references = self._cleanup_references()
                 if "credential_ref" in edited and edited["credential_ref"] != old_ref:
                     raise MaintenanceError("invalid_config")
                 old_mode = old_llm.get("credential_mode", "system_vault" if old_ref else "environment")
@@ -396,6 +426,8 @@ class SetupService:
                 # Environment and sibling dotenv settings have the same priority
                 # for both files, because the configuration root does not move.
                 environment = self._environment()
+                if deferred_workspace and FIELDS["workspace_dir"][3] in environment:
+                    raise MaintenanceError("environment_override")
                 effective = {name: environment.get(env_key, getattr(
                     config.storage if name == "data_dir" else config.sandbox if name == "workspace_dir" else config.memory,
                     name)) for name, (_, _, _, env_key) in FIELDS.items()
@@ -403,8 +435,11 @@ class SetupService:
                 effective = {name: str(value) if isinstance(value, Path) else value for name, value in effective.items()}
                 data_dirs.add(self._directories(effective)[0])
                 with ExitStack() as stack:
-                    for directory in sorted(data_dirs, key=lambda path: os.path.normcase(str(path))):
-                        stack.enter_context(InstanceLock(directory))
+                    # The running tools keep their original sandbox until restart.
+                    # Only this single-field operation can save under the config lease alone.
+                    if not deferred_workspace:
+                        for directory in sorted(data_dirs, key=lambda path: os.path.normcase(str(path))):
+                            stack.enter_context(InstanceLock(directory))
                     if self._read()[1] != revision:
                         raise MaintenanceError("revision_conflict")
                     if credential_action in {"replace", "remove"} and WindowsCredentialStore.valid_ref(old_ref):
@@ -438,6 +473,8 @@ class SetupService:
                         os.replace(stage, self.config_path)
                     stage = None
                     published = True
+                    if deferred_workspace:
+                        return {}
                     active_ref = str(edited.get("credential_ref", old_ref))
                     remaining: list[str] = []
                     for reference in pending_references:

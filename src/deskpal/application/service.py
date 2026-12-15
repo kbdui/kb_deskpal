@@ -22,7 +22,7 @@ from deskpal.conversation.repository import ConversationRepository
 from deskpal.execution_log import ExecutionLog
 from deskpal.goals import GoalManager
 from deskpal.memory.contracts import DeletionReceipt, MemoryItem, MemoryRuntime, MemoryStatus
-from deskpal.plugins.manifest import AGENT, SCHEDULE
+from deskpal.plugins.manifest import AGENT, FILES, SCHEDULE
 from deskpal.plugins.runtime import PluginRuntime
 from deskpal.planner.models import Plan
 from deskpal.plugins.schedule import record_schedule_occurrence, register_schedule_page
@@ -46,9 +46,12 @@ from .privacy import PrivacyCoordinator
 from .conversation_service import ConversationService
 from .reminders import ReminderInbox, ReminderPump
 from .task_review import TaskReviewService, required_permissions
-from .tool_catalog import ToolCatalog
+from .tool_catalog import ToolCatalog, display_name
 from .learning import FeedbackLearning
 from deskpal.memory.coordinator import MemoryCoordinator
+
+_DESKTOP_USER = "用户从桌面提交"
+_WORKSPACE_EDITS = frozenset({"write_text", "document_copy", "document_move", "document_delete"})
 
 
 class ApplicationService:
@@ -96,8 +99,10 @@ class ApplicationService:
         self.learning = FeedbackLearning(self, runtime)
         journal.add_validator(self._validate_memory)
         journal.add_validator(proposals.validate_task)
+        from .background import BackgroundWork
+        self._background = BackgroundWork(self)
         self._dispatcher = SubmissionDispatcher(core, tasks, journal,
-            guard=self.execution_guard, on_idle=self._maintenance)
+            guard=self.execution_guard, on_idle=self._background.idle)
         self._conversation_service = ConversationService(self._conversation_repository,
             self._conversations, tasks, self._privacy, self._dispatcher, core.revoke_pending,
             self._interaction.discard_tasks,
@@ -110,17 +115,14 @@ class ApplicationService:
             raise ValueError("Application requires the host tool registry")
         for tool in management_tools(self):
             self.tools.register_plugin_tool(AGENT, tool)
-        from deskpal.plugins.qq.runtime import MANIFEST as QQ
-        self.tools.declare_plugin(QQ)
+        from deskpal.plugins import bundled
+        bundled.declare(self.tools)
         self.plugins = PluginRuntime(store, self.tools.plugin_manifests())
         self.task_control = TaskControl(store)
-        core._task_control = self.task_control
         self.notification_policy = NotificationPolicy(store, quiet_start=config.proactive.quiet_start,
             quiet_end=config.proactive.quiet_end, zone=config.proactive.timezone)
         self.rules.quiet_check = self.notification_policy.is_quiet
         self.proactive = ProactiveCoordinator(self, self.notification_policy)
-        core._proactive_publication = self.proactive.can_publish
-        core._publication_control = lambda: self.notification_policy.publication
         journal.add_validator(self.proactive.validate_task)
         self._reminders = ReminderInbox(
             store, scheduling, policy=self.notification_policy,
@@ -128,20 +130,14 @@ class ApplicationService:
         )
         register_schedule_page(self.plugins, self._reminders.detail)
         from deskpal.plugins.execution import ChannelHost, ChannelInteraction, ChannelFeedback
-        from deskpal.plugins.qq.runtime import QqRuntime, QqTool, UnavailableQq
-        import sqlite3
         self.channels = ChannelHost(self)
-        try:
-            self.qq: Any = QqRuntime(self, self.channels)
-        except (sqlite3.Error, ValueError, OSError):
-            self.qq = UnavailableQq(self)
-        if isinstance(self.qq, QqRuntime):
-            self.channels.register('qq', self.qq)
-            for name in self.qq.tool_names:
-                self.tools.register_plugin_tool(QQ, QqTool(self.qq, name))
+        self._extensions = bundled.install(self)
+        self.qq = self._extensions['qq']  # 兼容现有插件设置接口。
         self.tools.set_channel_policy(self.channels.policy.check)
+        self.tools.workspace_preapproved = self._workspace_preapproved
         journal.add_validator(self.channels.validate_task)
-        core._channels = self.channels
+        core.attach_host(control=self.task_control, channels=self.channels,
+                         can_publish=self.proactive.can_publish, publication=lambda: self.notification_policy.publication)
         core.attach_feedback(ChannelFeedback(self.channels, self.learning))
         core.attach_interaction(ChannelInteraction(self.channels, self._interaction))
         self._reminder_pump = ReminderPump(self._reminders)
@@ -162,13 +158,13 @@ class ApplicationService:
         if self._started or self._cleanup_pending:
             return
         try:
+            self.plugins.dispatch('start')
             self._reminder_pump.start()
             # 归档期限属于本机存储维护，即使关闭主动行为也必须检查。
-            self._rule_thread = Thread(target=self._poll_rules, name="deskpal-proposals", daemon=True)
+            self._rule_thread = Thread(target=self._background.poll, name="deskpal-proposals", daemon=True)
             self._rule_thread.start()
             self._dispatcher.start()
             self._started = True
-            self.qq.start()
         except BaseException:
             self._reminder_pump.shutdown(self.config.workflow.shutdown_timeout_seconds)
             self._rule_stop.set()
@@ -239,16 +235,31 @@ class ApplicationService:
         return self._task_review.review(task_id)
 
     def task_page(self, *, offset: int = 0, limit: int = 50,
-                  statuses: tuple[TaskStatus, ...] | None = None) -> dict[str, Any]:
+                  statuses: tuple[TaskStatus, ...] | None = None,
+                  arrangements_only: bool = False) -> dict[str, Any]:
         """Bounded human-readable cards, without materializing Task bodies."""
         self._ready()
         with self.store.read_connection() as connection:
             self.store.check_privacy(connection)
-            result = self.tasks.page_summaries(offset=offset, limit=limit, statuses=statuses)
+            result = self.tasks.page_summaries(offset=offset, limit=limit, statuses=statuses,
+                arrangements_only=arrangements_only)
             for item in result["items"]:
                 row = connection.execute("SELECT CASE WHEN t.scrubbed=1 THEN '已清理任务' ELSE substr(t.request,1,120) END AS title,r.conversation_id FROM task t LEFT JOIN turn_ref r ON r.task_id=t.id WHERE t.id=?", (item["id"],)).fetchone()
                 assert row is not None
                 item.update(title=row["title"], conversation_id=row["conversation_id"])
+                if arrangements_only and item["status"] == TaskStatus.COMPLETED.value:
+                    tools = connection.execute("""
+                        SELECT name, COUNT(*) AS calls FROM (
+                            SELECT NULLIF(CASE WHEN json_valid(result) THEN json_extract(result,'$.tool_name') END,'') AS name,
+                                   step_index
+                            FROM attempt WHERE task_id=?
+                            UNION ALL
+                            SELECT 'deepseek_web_search', -1 FROM audit_outbox WHERE task_id=? AND event='model_web_search'
+                        ) GROUP BY name ORDER BY MIN(step_index), name
+                        """, (item["id"], item["id"]))
+                    item["tool_summary"] = [
+                        {"name": display_name(tool["name"]) if isinstance(tool["name"], str) else "工具名称不可用",
+                         "calls": tool["calls"]} for tool in tools]
             return result
 
     def task_updates(self, task_ids: list[str], known_revisions: dict[str, int] | None = None) -> dict[str, Any]:
@@ -359,12 +370,36 @@ class ApplicationService:
         if snapshot is not None:
             self._verify_snapshot(snapshot)
 
+    def workspace_edit_settings(self) -> dict[str, Any]:
+        path, revision = self.plugins.data(FILES.id).state("auto_edit_path", "")
+        return {"auto_edit_enabled": path == str(self.core.workspace_dir), "auto_edit_revision": revision}
+
+    def set_workspace_edit(self, enabled: bool, expected_revision: int) -> dict[str, Any]:
+        self._ready()
+        if type(enabled) is not bool:
+            raise ValueError("Invalid workspace edit setting")
+        active = str(self.core.workspace_dir)
+        self.plugins.data(FILES.id).set_state("auto_edit_path", active if enabled else "",
+                                            expected_revision=expected_revision)
+        return self.workspace_edit_settings()
+
+    def _workspace_preapproved(self, task_id: str, tool_name: str) -> bool:
+        if tool_name not in _WORKSPACE_EDITS or not self.workspace_edit_settings()["auto_edit_enabled"]:
+            return False
+        origin = self.journal.origin(task_id)
+        return origin["kind"] == "proactive" or (origin["kind"] == "user" and origin["basis"] == _DESKTOP_USER)
+
+    def revoke_desktop_workspace_edit(self, task_id: str) -> None:
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM task_origin WHERE task_id=? AND kind='user' AND basis=?",
+                       (task_id, _DESKTOP_USER))
+
     def submit(self, request: str, *, command_id: str | None = None,
                authorized_tools: Iterable[str] = (), high_risk_authorized_tools: Iterable[str] = (),
                dependencies: tuple[Any, ...] = (), use_policy: str | None = None,
                conversation_id: str | None = None,
                expected_conversation_epoch: int | None = None,
-               expected_context_epoch: int | None = None) -> Task:
+               expected_context_epoch: int | None = None, desktop_user: bool = False) -> Task:
         self._ready()
         if not self.config.llm.ready:
             raise WorkflowBlocked("模型连接尚未配置，请在设置 → 模型与连接中完成配置。")
@@ -385,6 +420,8 @@ class ApplicationService:
                     raise ValueError("Command ID already belongs to another application operation")
             if conversation_id is not None:
                 assert expected_conversation_epoch is not None
+                if desktop_user and self._humanization.turn(task.id) is None:
+                    self.journal.set_origin(task.id, "user", _DESKTOP_USER)
                 self._conversation_repository.bind(task.id, conversation_id,
                     expected_conversation_epoch, command_id=submission_command)
                 return
@@ -500,7 +537,8 @@ class ApplicationService:
     def conversation_update(self, id: str, expected_revision: int, command_id: str, *,
                             title: str | None = None, archived: bool | None = None) -> dict[str, Any]:
         self._ready()
-        return self._conversation_repository.update(id, expected_revision, command_id, title=title, archived=archived)
+        with self._privacy.exclusive():
+            return self._conversation_repository.update(id, expected_revision, command_id, title=title, archived=archived)
 
     def conversation_timeline(self, id: str, *, before: int | None = None,
                               after: int | None = None, limit: int = 50,
@@ -517,6 +555,23 @@ class ApplicationService:
     def conversation_task_location(self, id: str, task_id: str) -> dict[str, Any]:
         self._ready()
         return self._conversation_repository.task_location(id, task_id)
+
+    def workspace_attachment_path(self, conversation_id: str, item_id: str, attachment_id: str) -> dict[str, Any]:
+        from deskpal.sandbox.errors import PathViolation
+        from deskpal.sandbox.workspace import WorkspaceSandbox
+
+        self._ready()
+        attachment, recorded_workspace = self._conversation_repository.workspace_attachment(conversation_id, item_id, attachment_id)
+        if recorded_workspace != str(self.core.workspace_dir):
+            return {"unavailable": "这条附件属于其他工作区。"}
+        try:
+            sandbox = WorkspaceSandbox(self.core.workspace_dir)
+            if sandbox.workspace_dir != self.core.workspace_dir:
+                return {"unavailable": "工作区位置已经变化。"}
+            path = sandbox.resolve_path(attachment['path'])
+        except (PathViolation, OSError, RuntimeError, ValueError):
+            return {"unavailable": "文件已移动、删除或当前不可访问。"}
+        return {"local_path": str(path), "openable": attachment['openable']}
 
     def conversation_clear(self, id: str, expected_revision: int, command_id: str) -> dict[str, Any]:
         self._ready()
@@ -700,9 +755,12 @@ class ApplicationService:
             self._verify_snapshot(snapshot)
             if expected != snapshot.hash:
                 raise WorkflowBlocked("Review the exact persisted plan and provide its plan hash")
-            ordinary_required, high_required = required_permissions(snapshot, len(self.journal.attempts(task_id)))
-            if authorization - ordinary_required or high_risk - high_required:
+            completed = len(self.journal.attempts(task_id))
+            ordinary_plan, high_plan = required_permissions(snapshot, completed)
+            if authorization - ordinary_plan or high_risk - high_plan:
                 raise ValueError("Tool grants must match the exact persisted plan and permission levels")
+            ordinary_required, high_required = required_permissions(snapshot, completed,
+                preapproved=lambda name: self._workspace_preapproved(task_id, name))
             old_ordinary, old_high = self.core.pending_grants(task_id)
             if ordinary_required - (authorization | old_ordinary) or high_required - (high_risk | old_high):
                 raise WorkflowBlocked("Explicit grants for every required plan tool are required")
@@ -777,7 +835,8 @@ class ApplicationService:
                     attempts = self.journal.attempts(task_id)
                     if any(item.status not in {"Succeeded", "Failed"} for item in attempts):
                         raise WorkflowBlocked("存在结果不确定的操作，应先核实其实际结果。")
-                    ordinary, high = required_permissions(snapshot, len(attempts))
+                    ordinary, high = required_permissions(snapshot, len(attempts),
+                        preapproved=lambda name: self._workspace_preapproved(task_id, name))
                     tools = sorted(ordinary | high)
                     if not tools:
                         raise WorkflowBlocked("当前没有等待授权的工具操作。")
@@ -812,19 +871,23 @@ class ApplicationService:
         with self._dispatcher.control():
             return self.journal.append_amendment(task_id, content, command_id)
 
-    def submit_proactive(self, goal: str, basis: str, command_id: str, *, use_policy: str = "cloud_allowed") -> Task:
+    def submit_proactive(self, goal: str, basis: str, command_id: str, *, use_policy: str = "cloud_allowed",
+                         conversation: tuple[str, int] | None = None) -> Task:
         """P5 协调器的统一入口：仍由 Dispatcher / Core 工作，不伪造用户消息。"""
         self._ready()
         if not goal.strip() or len(goal.encode("utf-8")) > 8192:
             raise ValueError("Invalid proactive goal")
         return self._dispatcher.submit(goal, command_id=command_id, authorized_tools=frozenset(),
-            high_risk_authorized_tools=frozenset(), use_policy=use_policy, register=lambda task: self._register_proactive(task, basis, command_id))
+            high_risk_authorized_tools=frozenset(), use_policy=use_policy,
+            register=lambda task: self._register_proactive(task, basis, command_id, conversation))
 
-    def _register_proactive(self, task: Task, basis: str, command_id: str) -> None:
+    def _register_proactive(self, task: Task, basis: str, command_id: str,
+                            conversation: tuple[str, int] | None) -> None:
         self.journal.set_origin(task.id, "proactive", basis)
-        default = self._conversation_repository.ensure_default()
-        self._conversation_repository.bind(task.id, default['id'], default['context_epoch'],
-            command_id=command_id, proactive=True)
+        if conversation is None:
+            default = self._conversation_repository.ensure_default()
+            conversation = (default['id'], default['context_epoch'])
+        self._conversation_repository.bind(task.id, *conversation, command_id=command_id, proactive=True)
 
     def pause_task(self, task_id: str, command_id: str) -> Task:
         self._ready()
@@ -900,7 +963,7 @@ class ApplicationService:
             return replace(task, request="[redacted pending cleanup]", result=None, error=None)
         return task
 
-    def review_uncertain(self, task_id: str, verdict: str, evidence: str, *, command_id: str | None = None) -> Task:
+    def review_uncertain(self, task_id: str, verdict: str, evidence: str = "", *, command_id: str | None = None) -> Task:
         self._ready()
         payload = {"verdict": verdict, "evidence": evidence}
         with self.store.transaction():
@@ -1013,47 +1076,13 @@ class ApplicationService:
                 return
             deliver_audit(self.store, self._audit_sink)
 
-    def _maintenance(self) -> None:
-        """Existing worker startup/idle boundary, without an active Core call."""
-        if self._closing:
-            return
-        self._conversation_service.drain()
-        if self._cleanup_pending or self.journal.pending_deletions():
-            try:
-                self.retry_cleanup()
-            except RuntimeError:
-                return
-        if not self._cleanup_pending:
-            try:
-                self._humanization.discard_effects()
-                self.learning.recover()
-                self.learning.resume_work()
-                self.qq.poll()
-            finally:
-                self.flush_audit()
-
-    def _poll_rules(self) -> None:
-        next_proactive = 0.0
-        while not self._rule_stop.is_set():
-            try:
-                if not self._cleanup_pending:
-                    self.learning.repository.archive_due_candidates()
-                    self.plugins.tick()
-                    if self.config.proactive.enabled and monotonic() >= next_proactive:
-                        self.proactive.poll()
-                        next_proactive = monotonic() + self.config.proactive.poll_interval_seconds
-                    self._rule_error = None
-            except Exception as exc:
-                self._rule_error = type(exc).__name__
-            interval = self.config.proactive.poll_interval_seconds
-            self._rule_stop.wait(min(interval, 1.0) if self.plugins.has_ticks else interval)
-
     def diagnostics(self) -> dict[str, Any]:
         if self._closed:
             raise RuntimeError("Application is closed")
         return {"closing": self._closing, "cleanup_pending": self._cleanup_pending,
                 "pending_deletions": len(self.journal.pending_deletions()),
                 "pending_audit_page": len(self.store.pending_audit()), "proposal_error": self._rule_error,
+                "plugin_errors": self.plugins.diagnostics(), "trigger_errors": self.proactive.trigger_errors.copy(),
                 "reminders": self._reminders.diagnostics(),
                 "model_calls": self._humanization.call_diagnostics(),
                 "dispatcher": self._dispatcher.diagnostics()}
@@ -1070,8 +1099,7 @@ class ApplicationService:
             self._shutdown_started = True
             self._closing = True
             self._rule_stop.set()
-            self.qq.stopping = True
-            self.qq.stop_receiver()
+            self.plugins.dispatch('stop')
             self._reminder_pump.stop()
             self._dispatcher.stop_accepting()
 
@@ -1097,7 +1125,7 @@ class ApplicationService:
             self.flush_audit()
             self._reviewed.clear()
             self._live_pending.clear()
-            self.qq.close()
+            self.plugins.dispatch('close')
             self._release_resources()
             self._closed = True
             return True

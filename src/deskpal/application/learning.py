@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 import json
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
+from threading import RLock
 
 from deskpal.agent.context import PreparedTurn
 from deskpal.conversation.models import ConversationRef
@@ -37,6 +38,10 @@ _COMMIT_RULES = {
 }
 
 
+class _DeferReview(Exception):
+    """在两次模型调用之间交回唯一工作线程。"""
+
+
 class FeedbackLearning:
     def __init__(self, app: 'ApplicationService', memory: MemoryCoordinator) -> None:
         self.app, self.memory = app, memory
@@ -46,22 +51,22 @@ class FeedbackLearning:
             raise ValueError('Feedback requires the owned memory repository')
         self.repository = memory.repository
         self.store = LearningStore(self.repository)
+        self._delivery_lock = RLock()
         from .deferred_learning import DeferredLearningSources
         self.materials = DeferredLearningSources(app, self.store)
         # 旧版已明确保存的内容也补接真实消息关联；不推测缺失会话。
-        for item in memory.list_items():
-            if item.status == MemoryStatus.DELETED or item.source.origin not in ('user_message', 'user_confirmation') or not item.source.task_id:
-                continue
-            link = app._humanization.turn(item.source.task_id)
+        for memory_id, task in self.store.unlinked():
+            link = app._humanization.turn(task)
             if link:
-                self.store.link(item.id, [dict(kind='dialogue_turn', id=item.source.task_id + ':user',
+                self.store.link(memory_id, [dict(kind='dialogue_turn', id=task + ':user',
                     revision=link['sequence'], conversation_id=link['conversation_id'], available=True)])
 
     def _source_valid(self, refs: list[dict[str, Any]]) -> None:
         for ref in refs:
             if ref['kind'] == 'memory':
                 item = self.repository.get(ref['id'])
-                if item is None or item.status == MemoryStatus.DELETED or item.revision != ref['revision']:
+                if (item is None or item.status == MemoryStatus.DELETED or item.revision != ref['revision']
+                        or (item.source.use_policy != UsePolicy.CLOUD_ALLOWED and not self.app._interaction.allow_restricted)):
                     raise WorkflowBlocked('Learning source changed')
             elif ref['kind'] == 'dialogue_turn' and ref.get('available', True):
                 policy = self.app._humanization.reference_policy('dialogue_turn', ref['id'], ref['revision'])
@@ -92,29 +97,11 @@ class FeedbackLearning:
 
     def recover(self) -> None:
         """只投递已提交的角色调整，绝不重新运行来源任务或盲目覆盖新角色。"""
-        self._recover_summaries()
-        companion = self.app.core.companion_runtime
-        apply = getattr(companion, 'apply_learning')
-        for row in self.store.pending_effects():
-            body = json.loads(row['payload'])
-            changes = body.pop('memory_changes', {})
-            forgotten = body.pop('forgotten', [])
-            self._settle_memory_changes(row['task_id'], changes, forgotten)
-            try:
-                with self.app._privacy.publication(row['privacy_epoch']):
-                    self._source_valid(json.loads(row['refs']))
-                    followups = body.pop('followups', [])
-                    if body['source'].get('memory_epoch') != self.memory.epoch:
-                        raise WorkflowBlocked('Learning sources changed before role delivery')
-                    if not row['conversation_id'].startswith('single:') and self.app._conversations.context_epoch(row['conversation_id']) != row['conversation_epoch']:
-                        raise WorkflowBlocked('Learning conversation changed')
-                    if body['habits'] or body['emotion'] is not None:
-                        apply('learning:' + row['job_id'], **body)
-                    for index, followup in enumerate(followups):
-                        self.app.proactive.schedule_followup('learning:' + row['job_id'] + ':' + str(index), **followup)
-                    self.store.ack(row['job_id'], valid=True)
-            except (ValueError, WorkflowBlocked):
-                self.store.ack(row['job_id'], valid=False)
+        from .learning_delivery import deliver
+        with self._delivery_lock:
+            self._recover_summaries()
+            for row in self.store.pending_effects():
+                deliver(self, row)
 
     def _recover_summaries(self) -> None:
         from deskpal.conversation.runtime import ConversationConflict
@@ -132,26 +119,12 @@ class FeedbackLearning:
                 self.store.summary_status(row['job_id'], 'invalidated', 'summary_source_changed')
             except Exception:
                 self.store.summary_status(row['job_id'], 'pending', 'summary_delivery_failed')
-                raise
+                continue
 
     def review_candidates(self, now: datetime) -> list[dict[str, Any]]:
         """全体有效记录中选有界批次；已看修订和尝试时间分开，遗漏项不会被假记完成。"""
         attempts = json.loads(self.app.proactive._meta('review_attempts') or '{}')
-        candidates: list[MemoryItem] = []
-        for item in self.memory.list_items():
-            if (item.status not in (MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED, MemoryStatus.ACCEPTED)
-                    or item.draft.kind not in (MemoryKind.SEMANTIC, MemoryKind.EPISODIC)
-                    or (item.draft.expires_at is not None and item.draft.expires_at <= now)
-                    or (item.draft.review_after is not None and item.draft.review_after > now)
-                    or (not self.app._interaction.allow_restricted and item.source.use_policy != UsePolicy.CLOUD_ALLOWED)):
-                continue
-            if (item.draft.review_after is not None or
-                    item.status in (MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED)):
-                candidates.append(item)
-        candidates.sort(key=lambda item: (attempts.get(item.id, {}).get('at', 0),
-            0 if item.draft.review_after is not None else 1,
-            item.draft.review_after or item.recorded_at, item.id))
-        return [dict(kind='memory', id=item.id, revision=item.revision) for item in candidates[:16]]
+        return self.store.due(now, self.app._interaction.allow_restricted, attempts)
 
     def _note_review_attempt(self, items: dict[str, MemoryItem]) -> None:
         """轮转记录不代表复查成功；无输出和失败项仍有资格在后续批次出现。"""
@@ -177,220 +150,8 @@ class FeedbackLearning:
 
     def _input(self, task_id: str, request: str, response: str, observations: tuple[dict[str, Any], ...],
                context: PreparedTurn, batch: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, MemoryItem]]:
-        catalog: dict[str, Any] = {}
-        refs: list[dict[str, Any]] = []
-        now = self.app.proactive.clock()
-        source_task = self.app.tasks.get(task_id)
-        snapshot = self.app.journal.get_plan(task_id)
-        management = list(snapshot.plan.memory_requests) if snapshot else []
-        created_at = source_task.created_at.isoformat() if source_task else now.isoformat()
-        current_ref = dict(kind='dialogue_turn', id=task_id + ':user', revision=max(1, context.sequence),
-                           conversation_id=context.conversation_id, available=True, use_policy=context.use_policy)
-        user_speaker = dict(speaker_id='local:user', speaker_name='用户', speaker_kind='person', channel='deskpal')
-        character_speaker = dict(speaker_id='character:' + context.role_id, speaker_name='当前角色', speaker_kind='character', channel='deskpal')
-        if context.origin == 'user':
-            from deskpal.conversation.exchanges import user_text
-            with self.app.store.read_connection() as db:
-                request = user_text(db, task_id, request)
-                additions = [row[0] for row in db.execute('SELECT content FROM task_amendment WHERE task_id=? ORDER BY sequence', (task_id,))]
-            if additions:
-                request += '\n\n' + '\n\n'.join(additions)
-        if management and (context.origin != 'user' or any(row['quote'] not in request for row in management)):
-            raise WorkflowBlocked('Memory management requires actual current user words')
-        catalog['user'] = dict(content=request, role='user', origin='user_message', refs=[current_ref], use_policy=context.use_policy, created_at=created_at, **user_speaker)
-        refs.append(current_ref)
-        if context.origin == 'proactive':
-            catalog.pop('user', None)
-            refs.remove(current_ref)
-        # 助手草稿可供理解，不可作为独立事实或习惯的授权依据。
-        catalog['assistant'] = dict(content=response, role='assistant', origin='assistant_output', refs=[], published=False, **character_speaker)
-        organized = self.store.organized_messages({entry['source_ref']['id']: str(entry.get('content', ''))
-            for entry in context.history if entry.get('source_ref')})
-        for index, entry in enumerate(context.history):
-            source = entry.get('source_ref')
-            if not source or source['id'] in organized:
-                continue
-            ref = dict(kind='dialogue_turn', id=source['id'], revision=source['revision'],
-                conversation_id=context.conversation_id, available=True, use_policy=source.get('use_policy', context.use_policy))
-            historical_task = self.app.tasks.get(source['id'].rsplit(':', 1)[0])
-            catalog[f'history{index}'] = dict(content=str(entry.get('content', '')), role=entry.get('role', 'assistant'),
-                origin='user_message' if entry.get('role') == 'user' else 'assistant_output', refs=[ref],
-                published=True, **(user_speaker if entry.get('role') == 'user' else character_speaker),
-                use_policy=source.get('use_policy', context.use_policy), created_at=historical_task.created_at.isoformat() if historical_task else created_at)
-            refs.append(ref)
-        for index, observation in enumerate(observations):
-            if observation.get('tool_name') == 'reflection_record':
-                continue  # 单独读取宿主成果；不把自述工具回执误当作客观观察。
-            content = json.dumps(observation, ensure_ascii=False, allow_nan=False)
-            if len(content.encode('utf-8')) > 6000:
-                content = json.dumps({key: observation.get(key) for key in ('tool_name', 'call_id', 'success', 'outcome')})
-            ref = dict(kind='tool_result', id=task_id + ':' + str(index), revision=1,
-                conversation_id=context.conversation_id, available=True)
-            catalog[f'tool{index}'] = dict(content=content, role='tool', origin='tool_result', refs=[ref], use_policy=context.use_policy, created_at=created_at)
-            refs.append(ref)
-        if context.origin == 'proactive':
-            from deskpal.proactive.reflection import read
-            thought = read(self.app, task_id)
-            if thought:
-                ref = dict(kind='reflection', id=task_id, revision=1, available=True)
-                catalog['reflection'] = dict(content=thought['content'], role='assistant',
-                    origin='character_reflection', refs=[ref], published=False, available=True,
-                    created_at=thought['created_at'], use_policy=thought['use_policy'], **character_speaker)
-                refs.append(ref)
-        materials = batch.get('materials', []) if batch is not None else self.materials.select()
-        admitted = {(ref['kind'], ref['id']) for entry in catalog.values() for ref in entry.get('refs', [])}
-        for index, material in enumerate(materials):
-            material_entry = self.materials.load(material)
-            if material_entry is None:
-                raise WorkflowBlocked('Frozen deferred learning source changed')
-            source = material_entry['refs'][0]
-            if (source['kind'], source['id']) in admitted:
-                continue
-            speaker = user_speaker if material_entry['role'] == 'user' else character_speaker
-            catalog['deferred' + str(index)] = {**speaker, **material_entry}
-            refs.append(source)
-            admitted.add((source['kind'], source['id']))
-        candidates = [item for item in self.memory.list_items() if item.status in
-            (MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED, MemoryStatus.ACCEPTED)
-            and item.draft.kind in (MemoryKind.SEMANTIC, MemoryKind.EPISODIC)
-            and (item.draft.expires_at is None or item.draft.expires_at > now)
-            and (self.app._interaction.allow_restricted or item.source.use_policy == UsePolicy.CLOUD_ALLOWED)]
-        due_ids = [ref['id'] for ref in self.review_candidates(now)] if batch is None else []
-        due_items = {item.id: item for item in candidates}
-        if request and batch is None:
-            relevant = {row.id for row in context.memory_records}
-            recent_tasks = {str(entry.get('source_ref', {}).get('id', '')).rsplit(':', 1)[0]
-                            for entry in context.history}
-            candidates = [item for item in candidates if item.id in relevant
-                or item.source.task_id == task_id or item.source.task_id in recent_tasks
-                or _lexical(request, item.draft.content) >= .25]
-        if request:
-            candidates.sort(key=lambda item: (-_lexical(request, item.draft.content),
-                0 if item.status != MemoryStatus.ACCEPTED else 1, -item.recorded_at.timestamp()))
-        selected = candidates[:16]
-        if batch is None:
-            due = [due_items[key] for key in due_ids if key in due_items]
-            # 普通整理为到期项留出位置，同时给本轮新信息保留输入空间。
-            selected = (due[:4] + [item for item in candidates if item.id not in due_ids][:4]
-                if request else due[:16])
-        if batch is not None:
-            selected = []
-            eligible = {item.id: item for item in candidates}
-            for ref in batch['refs']:
-                item = eligible.get(ref['id'])
-                if item is None or item.revision != ref['revision']:
-                    raise WorkflowBlocked('Frozen review target changed or became unavailable')
-                selected.append(item)
-        # 显式管理目标不参与普通相关性淘汰；仍只接收真实、可用的现行记忆。
-        if management:
-            required_ids = {key for row in management for key in row['targets']}
-            eligible = {item.id: item for item in self.memory.list_items() if item.status in
-                (MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED, MemoryStatus.ACCEPTED, MemoryStatus.ARCHIVED)
-                and (self.app._interaction.allow_restricted or item.source.use_policy == UsePolicy.CLOUD_ALLOWED)}
-            selected = [eligible[key] for key in sorted(required_ids) if key in eligible] + [item for item in selected if item.id not in required_ids]
-        items = {item.id: item for item in selected}
-        understandings: list[dict[str, Any]] = []
-        for index, item in enumerate(selected):
-            ref = dict(kind='memory', id=item.id, revision=item.revision, conversation_id=item.source.session_id, available=True)
-            refs.append(ref)
-            original_refs = self.store.refs(item.id)
-            available = item.source.content != '[原消息已清除]'
-            evidence = item.source.content
-            if request and batch is None:
-                # Keep only the quotation attached to the understanding.
-                # Reading the complete source chat is an explicit lookup.
-                evidence = item.draft.quote if item.draft.quote in evidence else ''
-            catalog[f'memory{index}'] = dict(content=evidence if available else '', role='evidence',
-                origin=item.source.origin, refs=[ref], available=available, use_policy=item.source.use_policy.value)
-            catalog[f'memory{index}']['created_at'] = item.source.created_at.isoformat()
-            catalog[f'memory{index}'].update(source_task_id=item.source.task_id, source_session_id=item.source.session_id)
-            catalog[f'memory{index}'].update({key: getattr(item.source, key) for key in
-                ('speaker_id', 'speaker_name', 'speaker_kind', 'channel')})
-            understandings.append(dict(id=item.id, revision=item.revision, status=item.status.value,
-                content=item.draft.content, destination=item.draft.destination, claim_type=item.draft.claim_type.value,
-                subject=item.draft.subject,
-                reason=item.draft.reason, uncertainty=item.draft.uncertainty,
-                quote=item.draft.quote,
-                review_after=item.draft.review_after.isoformat() if item.draft.review_after else None,
-                archive_after=item.draft.archive_after.isoformat() if item.draft.archive_after else None,
-                valid_from=item.draft.valid_from.isoformat() if item.draft.valid_from else None,
-                valid_to=item.draft.valid_to.isoformat() if item.draft.valid_to else None,
-                original_source_key=f'memory{index}', source_refs=original_refs))
-        previous = self.app._conversation_repository.context_summary(context.conversation_id, context.conversation_epoch,
-            allow_restricted=self.app._interaction.allow_restricted) if not context.conversation_id.startswith('single:') else None
-        if previous and not previous.get('unavailable'):
-            refs.extend(dict(kind=ref['kind'], id=ref['id'], revision=ref['revision'],
-                conversation_id=context.conversation_id, available=True,
-                use_policy=ref.get('use_policy', context.use_policy)) for ref in previous['refs'])
-        payload = dict(catalog=catalog, understandings=understandings, role=json.loads(context.role_json),
-            previous_summary=previous, now=now.isoformat())
-        if management:
-            payload['memory_requests'] = management
-        rejections = self.app.journal.rejected_authorizations(task_id)
-        if rejections:
-            payload['authorization_rejections'] = list(rejections)
-        if batch is not None:
-            payload['review_goal'] = batch.get('goal')
-        # 宿主恢复实际可读原消息；模型旧理由不能冒充新的依据。
-        source_refs: list[dict[str, Any]] = []
-        if not request or batch is not None:
-            source_refs = [ref for item in selected for ref in self.store.refs(item.id)]
-            if batch is not None:
-                source_refs.extend(batch['sources'])
-            emotion = payload['role'].get('current_emotion')
-            if emotion:
-                source_refs.extend(emotion['source'].get('refs', []))
-        for ref in source_refs[:64]:
-            if ref['kind'] == 'plugin_experience' and ref.get('available', True):
-                from deskpal.plugins.experiences import read as read_experience
-                experience = read_experience(self.app, ref['id'])
-                if experience and (experience['use_policy'] != 'local_only' or self.app._interaction.allow_restricted):
-                    catalog['source:plugin:' + ref['id']] = dict(experience, origin='plugin_experience',
-                        role='assistant', available=True, refs=[ref], published=False, previously_organized=True,
-                        source_task_id=ref['id'], source_session_id='plugin:' + experience['plugin_id'] + ':' + experience['account_id'] + ':' + experience['source_conversation'],
-                        experience_metadata={key: experience[key] for key in ('plugin_id', 'account_id', 'source_conversation', 'events')})
-                    refs.append(ref)
-                continue
-            if ref['kind'] == 'reflection' and ref.get('available', True):
-                from deskpal.proactive.reflection import read
-                thought = read(self.app, ref['id'])
-                if thought and (thought['use_policy'] != 'local_only' or self.app._interaction.allow_restricted):
-                    catalog['source:' + ref['id']] = dict(thought, origin='character_reflection',
-                        role='assistant', available=True, refs=[ref], published=False)
-                    refs.append(ref)
-                continue
-            if ref['kind'] != 'dialogue_turn' or not ref.get('available', True):
-                continue
-            policy = self.app._humanization.reference_policy(ref['kind'], ref['id'], ref['revision'])
-            if policy is None or (policy == 'local_only' and not self.app._interaction.allow_restricted):
-                continue
-            source_task = self.app.tasks.get(ref['id'].rsplit(':', 1)[0])
-            if source_task is None:
-                continue
-            key = 'source:' + ref['id']
-            if key in catalog:
-                continue
-            is_user = ref['id'].endswith(':user')
-            content = source_task.request if is_user else str((source_task.result or {}).get('response', ''))
-            if not content or len(content.encode('utf-8')) > 8000:
-                continue
-            value = dict(content=content, role='user' if is_user else 'assistant',
-                origin='user_message' if is_user else 'assistant_output', refs=[ref],
-                published=True, **(user_speaker if is_user else character_speaker),
-                available=True, use_policy=policy, created_at=source_task.created_at.isoformat())
-            if len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) + len(json.dumps(value, ensure_ascii=False).encode('utf-8')) > 85000:
-                continue
-            catalog[key] = value
-            refs.append(ref)
-        # 整个历史单元按预算省略；不截断原话或否定词。
-        while len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) > 90000 and understandings:
-            if management and any(understandings[-1]['id'] in row['targets'] for row in management):
-                raise WorkflowBlocked('Memory management context exceeds budget')
-            removed = understandings.pop()
-            catalog.pop(removed['original_source_key'])
-            items.pop(removed['id'])
-            refs = [ref for ref in refs if not (ref['kind'] == 'memory' and ref['id'] == removed['id'])]
-        return payload, refs, items
+        from .learning_context import build_input
+        return build_input(self, task_id, request, response, observations, context, batch)
 
     def _lookup_organized_history(self, query: str, context: PreparedTurn, payload: dict[str, Any],
                                   refs: list[dict[str, Any]]) -> None:
@@ -443,7 +204,7 @@ class FeedbackLearning:
     def resume_work(self) -> None:
         """唯一后台的安全空闲边界：恢复未提交的评估，不重放来源工具。"""
         for job in self.store.recoverable():
-            if self.app._closing:
+            if self.app._closing or self.app.task_control.foreground_pending():
                 return
             if job['task_id'] in self.store.organized_turns({job['task_id']}):
                 self.store.finish(job['id'], 'cancelled', 'covered_by_later_learning')
@@ -554,18 +315,26 @@ class FeedbackLearning:
             for row in self.repository._db.execute(
                     "SELECT understanding FROM learning_record WHERE job_id=? AND action='management' ORDER BY rowid", (identity,)):
                 reports.append(json.loads(row[0]))
-            delivery = self.repository._db.execute('SELECT status FROM learning_role_outbox WHERE job_id=?', (identity,)).fetchone()
+            delivery = self.repository._db.execute("SELECT status,json_extract(payload,'$._delivery') FROM learning_role_outbox WHERE job_id=?", (identity,)).fetchone()
+            summary = self.repository._db.execute('SELECT status FROM learning_summary_outbox WHERE job_id=?', (identity,)).fetchone()
         status = job['status'] if job else 'not_run'
-        if status == 'completed' and delivery and delivery[0] == 'pending':
+        states = [item[0] for item in (delivery, summary) if item]
+        progress = json.loads(delivery[1]) if delivery and delivery[1] else {}
+        if summary:
+            progress['summary'] = {'status': summary[0]}
+        if status == 'completed' and 'pending' in states:
             status = 'delivery_pending'
-        return dict(status=status, saved_understandings=saved, **({'management': reports} if reports else {}))
+        if status == 'completed' and 'invalidated' in states:
+            status = 'delivery_partial'
+        return dict(status=status, saved_understandings=saved,
+                    **({'delivery': progress} if progress else {}), **({'management': reports} if reports else {}))
 
-    def _settle_memory_changes(self, task_id: str, changes: dict[str, Any], forgotten: list[str]) -> None:
-        """可重放的跨库投递；本库修改已完成，不再调用模型或重新写记忆。"""
+    def _release_turn_sources(self, task_id: str, changes: dict[str, Any], forgotten: list[str]) -> None:
+        """先更新当前轮次所依赖的快照，避免把本次遗忘误判成外部修改。"""
         if not changes:
             return
         ids = set(changes)
-        if task_id in self.app._interaction._prepared:
+        if self.app._interaction.has_turn(task_id):
             self.app._interaction.settle_learning(task_id, ids, drop_summary=bool(forgotten))
         else:
             snapshot_context = self.app._humanization.context(task_id, 'planning')
@@ -575,8 +344,7 @@ class FeedbackLearning:
                     if not (forgotten and item.get('kind') == 'conversation_summary')
                     and not any(kind == 'memory' and name in ids for kind, name, _ in _refs(item.get('refs', ()))))
                 self.app._humanization.renew_memory(task_id, '', 0, items)
-        self.app.core._task_dependencies[task_id] = tuple(ref for ref in
-            self.app.core._task_dependencies.get(task_id, ()) if ref[0] not in ids)
+        self.app.core.release_memory(task_id, ids)
         # 先撤下依赖，再持久化后续快照；删除不能擦除实际聊天正文。
         with self.app.store.transaction() as db:
             for identity in ids:
@@ -590,7 +358,12 @@ class FeedbackLearning:
                 organize_memory=snapshot.plan.organize_memory, memory_requests=snapshot.plan.memory_requests),
                 tuple(self.app.tools.list_tools()), str(self.app.core.workspace_dir),
                 tuple(ref for ref in snapshot.memory_refs if ref[0] not in ids))
-        for identity in ids:
+
+    def _settle_memory_changes(self, task_id: str, changes: dict[str, Any], forgotten: list[str]) -> None:
+        """重启时没有当前轮次，需先恢复快照，再清理其它引用。"""
+        if not self.app._interaction.has_turn(task_id):
+            self._release_turn_sources(task_id, changes, forgotten)
+        for identity in changes:
             self.app._conversation_repository.invalidate_memory_summaries(identity)
         for identity in forgotten:
             affected = self.app.journal.scrub_memory(identity, keep_task=task_id)
@@ -659,6 +432,9 @@ class FeedbackLearning:
             self.app.tasks.update_status(task.id, TaskStatus.COMPLETED,
                 result={'internal_learning': True, 'task_purpose': 'memory_review', 'delivery': 'silent',
                         'learning_receipt': self._job_receipt('review:' + command_id), 'warnings': list(warnings)})
+        except _DeferReview:
+            self.app.enqueue_learning_review(command_id)
+            return
         except Exception:
             if task is None:
                 raise  # 非预期的存储/创建故障仍须暴露，不能伪装成正常跳过。
@@ -673,7 +449,6 @@ class FeedbackLearning:
              observations: tuple[dict[str, Any], ...], context: PreparedTurn, batch: dict[str, Any] | None = None) -> tuple[str, ...]:
         if kind == 'turn' and task_id in self.store.organized_turns({task_id}):
             return ()
-        source_epoch = self.memory.epoch
         payload, refs, items = self._input(task_id, request, response, observations, context, batch)
         if kind == 'review':
             payload['catalog'].pop('user', None)
@@ -689,8 +464,6 @@ class FeedbackLearning:
         lookup_used = False
         def guard() -> None:
             self.app._privacy.check(context.privacy_epoch)
-            if self.memory.epoch != source_epoch:
-                raise WorkflowBlocked('Learning evidence changed while the model was working')
             if self.app._closing:
                 raise TaskCancellationRequested('Application closing')
             task = self.app.tasks.get(task_id)
@@ -722,6 +495,9 @@ class FeedbackLearning:
         correction_code, correction_field = '', ''
         correction_diagnostics: dict[str, Any] = {}
         for _ in range(max(0, 3 - job['attempts'])):
+            if kind == 'review' and self.app.task_control.foreground_pending():
+                self.store.finish(identity, 'pending', 'waiting_for_foreground')
+                raise _DeferReview
             attempt = self.store.attempt(identity)
             stage, evaluation_started = 'validate', False
             outcome = 'source_invalidated'
@@ -757,7 +533,7 @@ class FeedbackLearning:
                 return ()
             except RetryableLLMError as error:
                 stage, outcome = 'model', 'provider_failure'
-                self.store.finish(identity, 'failed', 'temporary_model_failure')
+                self.store.finish(identity, 'pending' if kind == 'review' and attempt < 3 else 'failed', 'temporary_model_failure')
                 # 超时没有产生新提议，不能清掉此前已确认的字段/时间错误。
                 # 后续仍带同一份纠错诊断；新校验错误或补查换入资料时再更新它。
                 delay = min(1.0, .25 * 2 ** (attempt - 1)) if attempt < 3 else 0.0
@@ -799,7 +575,8 @@ class FeedbackLearning:
                 correction_diagnostics = details
                 self.app._interaction.gateway.annotate(task_id, 'memory_evaluation',
                     {'processing_code': correction_code, 'processing_field': correction_field, **details})
-                self.store.finish(identity, 'failed', 'invalid_feedback_proposal')
+                self.store.finish(identity, 'pending' if kind == 'review' and attempt < 3 and correction_code != 'input_limit'
+                                  else 'failed', 'invalid_feedback_proposal')
                 if correction_code == 'input_limit':
                     return ('本轮记忆整理输入超出上限，未重发模型请求；实际操作和回复正常提交。',)
                 continue
@@ -837,6 +614,10 @@ class FeedbackLearning:
         forgotten = [row['id'] for row in result['reviews'] if row['decision'] == 'forget']
         changed: dict[str, tuple[str, int]] = {}
         role_habits: list[dict[str, Any]] = []
+        snapshots = {row['id']: row['revision'] for row in payload.get('pending_attention', [])}
+        attention_changes = [dict(id=row['id'], revision=snapshots[row['id']], end=row['action'] == 'end',
+                                  **({'due_at': row['due_at']} if 'due_at' in row else {}))
+                             for row in result.get('attention_changes', [])]
         followups: list[dict[str, Any]] = []
         for row in result.get('followups', []):
             due = moment(row['due_at'])
@@ -956,6 +737,8 @@ class FeedbackLearning:
                 selected_refs.extend(self._references(emotion, catalog))
             for followup in followups:
                 selected_refs.extend(followup['refs'])
+            for change in result.get('attention_changes', []):
+                selected_refs.extend(self._references(change, catalog))
             def committed(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 return [dict(ref, id=changed[ref['id']][0], revision=changed[ref['id']][1])
                     if ref['kind'] == 'memory' and ref['id'] in changed else ref for ref in values]
@@ -971,7 +754,7 @@ class FeedbackLearning:
                 if request['action'] == 'forget' and report['status'] == 'applied':
                     value['reason'] = '已遗忘指定提炼记忆，聊天原文保留。'
                 self.store.record(identity, None, 'management', json.dumps(value, ensure_ascii=False), '', '')
-            if role_habits or emotion is not None or followups or changed:
+            if role_habits or emotion is not None or followups or attention_changes or changed:
                 for habit in role_habits:
                     habit['host_refs'] = committed(self._references(habit, catalog))
                 if emotion is not None:
@@ -987,6 +770,8 @@ class FeedbackLearning:
                         learning_at=self.app.proactive.clock().timestamp()),
                     habits=role_habits, emotion=emotion, use_policy=role_policy,
                     followups=[dict(row, refs=committed(row['refs'])) for row in followups],
+                    attention_changes=attention_changes,
+                    attention_sources=[committed(self._references(edit, catalog)) for edit in result.get('attention_changes', [])],
                     memory_changes=changed, forgotten=forgotten))
             summary = result['summary']
             if summary is not None and not changed and not context.conversation_id.startswith('single:'):
@@ -1007,23 +792,14 @@ class FeedbackLearning:
             self.store.mark_messages({self.materials.key(ref): entry['content'] for entry in catalog.values()
                 for ref in entry.get('refs', []) if ref['kind'] in {'reflection', 'plugin_experience'}})
         # SQLite 事务已提交；跨库靠幂等回执恢复，不把网络或另一个库放进本库事务。
-        if changed and context.task_id in self.app._interaction._prepared:
-            self.app._interaction.settle_learning(context.task_id, set(changed), drop_summary=bool(forgotten))
-            self.app.core._task_dependencies[context.task_id] = tuple(ref for ref in
-                self.app.core._task_dependencies.get(context.task_id, ()) if ref[0] not in changed)
-            snapshot = self.app.journal.get_plan(context.task_id)
-            if snapshot and any(ref[0] in changed for ref in snapshot.memory_refs):
-                from deskpal.planner.models import Plan
-                self.app.journal.save_round(context.task_id, Plan(snapshot.plan.reply, action=snapshot.plan.action,
-                    organize_memory=snapshot.plan.organize_memory, memory_requests=snapshot.plan.memory_requests),
-                    tuple(self.app.tools.list_tools()), str(self.app.core.workspace_dir),
-                    tuple(ref for ref in snapshot.memory_refs if ref[0] not in changed))
+        if changed and self.app._interaction.has_turn(context.task_id):
+            self._release_turn_sources(context.task_id, changed, forgotten)
         delivery_failed = False
         try:
             self.recover()
         except Exception:
             delivery_failed = True  # 本库已经提交，不能退回未完成后重复保存。
-        if (role_habits or emotion is not None) and context.task_id in self.app._interaction._prepared:
+        if (role_habits or emotion is not None) and self.app._interaction.has_turn(context.task_id):
             role = getattr(self.app.core.companion_runtime, 'context')(context.conversation_id, context.conversation_epoch,
                 context.task_id, allow_restricted=self.app._interaction.allow_restricted)
             self.app._interaction.refresh_role(context.task_id, role['revision'])

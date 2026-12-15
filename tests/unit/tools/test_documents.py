@@ -190,9 +190,15 @@ def test_size_limit_and_same_file_rejection_have_no_side_effect(documents, opera
     assert not (root / "new").exists()
     with pytest.raises(ValueError):
         getattr(sandbox, operation)("large.bin", "large.bin", overwrite=True)
-    with pytest.raises(ValueError):
-        sandbox.delete_file("large.bin")
     assert (root / "large.bin").read_bytes() == b"x" * 33
+
+
+def test_delete_file_does_not_apply_content_read_limit(documents):
+    root, sandbox, _ = documents
+    path = root / "large.bin"
+    path.write_bytes(b"x" * 33)
+    assert sandbox.delete_file("large.bin") == {"path": "large.bin", "bytes_deleted": 33}
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("operation", ["copy_file", "move_file"])

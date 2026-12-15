@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from deskpal.application.instance import InstanceLock
+from deskpal.config import load_config
 from deskpal.credentials import WindowsCredentialStore
 from deskpal.maintenance.errors import MaintenanceError
 from deskpal.maintenance.setup import SetupService
@@ -108,6 +109,44 @@ def test_busy_original_data_dir_prevents_path_change(tmp_path: Path) -> None:
             service.save({"data_dir": "new-data"}, expected_revision=state["revision"])
     assert failure.value.code == "busy"
     assert service.config_path.read_bytes() == before
+
+
+def test_workspace_change_while_backend_is_running_applies_on_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "deskpal.toml"
+    config_path.write_text('[llm]\nprovider="offline"\n[sandbox]\nworkspace_dir="workspace"\n[custom]\nvalue=1\n', encoding="utf-8")
+    config = load_config(config_path)
+    active = config.sandbox.workspace_dir
+    active.mkdir()
+    original_file = active / "留在原目录.txt"
+    original_file.write_text("existing", encoding="utf-8")
+    target = tmp_path / "新工作区"
+    target.mkdir()
+    service = SetupService(config_path)
+    before = service.workspace_status(active)
+    assert before["restart_required"] is False
+
+    with InstanceLock(config.storage.data_dir):
+        saved = service.save_workspace(str(target), expected_revision=before["revision"], active=active)
+        assert saved["active_path"] == str(active) and saved["configured_path"] == str(target)
+        assert saved["restart_required"] is True
+        with pytest.raises(MaintenanceError) as error:
+            service.save_workspace(str(active), expected_revision=before["revision"], active=active)
+        assert error.value.code == "revision_conflict"
+        with pytest.raises(MaintenanceError) as error:
+            service.save_workspace(str(config.storage.data_dir), expected_revision=saved["revision"], active=active)
+        assert error.value.code == "unsafe_path"
+    assert original_file.read_text(encoding="utf-8") == "existing" and not list(target.iterdir())
+    assert load_config(config_path).sandbox.workspace_dir == target
+    assert tomllib.loads(config_path.read_text(encoding="utf-8"))["custom"] == {"value": 1}
+    assert service.workspace_status(target)["restart_required"] is False
+
+    monkeypatch.setenv("DESKPAL_WORKSPACE_DIR", str(active))
+    overridden = service.workspace_status(target)
+    assert overridden["environment_override"] is True
+    with pytest.raises(MaintenanceError) as error:
+        service.save_workspace(str(active), expected_revision=overridden["revision"], active=target)
+    assert error.value.code == "environment_override"
+    assert service.workspace_status(target)["revision"] == saved["revision"]
 
 
 def test_environment_source_is_visible_without_echoing_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

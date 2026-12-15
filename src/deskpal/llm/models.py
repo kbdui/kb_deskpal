@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal
 
-from deskpal.tools.models import ToolCall
+from deskpal.tools.models import ToolCall, ToolResult
 
 
 @dataclass(frozen=True)
@@ -30,4 +30,5 @@ class LLMResponse:
     model: str = ""
     usage: LLMUsage | None = None
     request_id: str = ""
+    web_search: ToolResult | None = None
 

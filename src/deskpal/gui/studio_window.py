@@ -4,11 +4,14 @@ import base64
 from collections.abc import Callable
 from importlib import resources
 import json
+import os
+from pathlib import Path
+import sys
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QPixmap
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QProcess, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QPixmap
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 
 from deskpal.response.templates import legacy_chat_reply
 
@@ -16,11 +19,12 @@ from .channel import Channel
 from .chat import ChatCoordinator
 from .pet_window import clamp_position
 from .preferences import GuiPreferences
+from .startup import StartupRegistration
 from .studio_surface import StudioSurface
 from .tool_results import operation_records, studio_operation_records
 
-PAGES = ("chat", "plans", "memory", "plugins", "settings")
-SETTINGS = ("role", "appearance", "notifications", "data", "model", "mobile")
+PAGES = ("chat", "plans", "memory", "plugins", "settings", "activity")
+SETTINGS = ("role", "appearance", "notifications", "data", "model", "mobile", "proactive")
 SLOTS = {"role": "character_avatar", "user": "user_avatar", "pet": "pet_main",
          "pet_thinking": "pet_thinking", "pet_focused": "pet_focused",
          "pet_pleased": "pet_pleased", "pet_alert": "pet_alert"}
@@ -202,9 +206,11 @@ class StudioChatSurface(StudioSurface):
             display_items.append(item)
         payload = {
             "id": identity, "default": c.default_id, "title": selected.get("title"), "items": display_items,
-            "sessions": [{"id": key, "title": item.get("title") or "未命名会话"}
+            "sessions": [{"id": key, "title": item.get("title") or "未命名会话",
+                          "archived": bool(item.get("archived_at") or item.get("archived"))}
                          for key, item in c.conversations.items()],
             "moreSessions": c.directory_more, "archived": c.archived, "submissions": submissions,
+            "sessionArchived": bool(selected.get("archived_at") or selected.get("archived")),
             "draft": c.draft(identity).text if identity else "",
             "awaitingInput": selected.get('awaiting_input', []),
             "reviews": reviews, "events": events, "available": c.available and bool(identity),
@@ -358,6 +364,20 @@ class StudioChatSurface(StudioSurface):
             self._push_chat()
         elif action == "message-part":
             self._load_message_part(args)
+        elif action in {"attachment-open", "attachment-reveal"}:
+            self._workspace_attachment(action, args)
+        elif action == "copy-chat-code":
+            text = args.get("text")
+            if isinstance(text, str) and len(text) <= 65536:
+                QApplication.clipboard().setText(text)
+                self._toast("已复制代码。")
+        elif action == "open-web-link":
+            value = args.get("url")
+            if isinstance(value, str) and 0 < len(value) <= 8192:
+                url = QUrl(value, QUrl.ParsingMode.StrictMode)
+                if url.isValid() and url.scheme() in {"https", "http"} and url.host() and not url.userInfo():
+                    if not QDesktopServices.openUrl(url):
+                        self._toast("浏览器无法打开这个链接。")
         elif action in {"records", "close-records"} and self.mode == "main":
             if action == "close-records":
                 self._close_records()
@@ -373,7 +393,10 @@ class StudioChatSurface(StudioSurface):
 
     def _conversation_action(self, action: str, args: dict) -> None:
         c = self.chat_coordinator
-        identity = args.get("id") if action == "clear-history" else self.identity
+        identity = args.get("id") if action == "clear-history" else args.get("id", self.identity)
+        if action != "clear-history" and identity != self.identity:
+            self._toast("当前会话已切换，请重新打开管理窗口。")
+            return
         if identity not in c.conversations:
             return
         if action == "clear-history":
@@ -385,7 +408,10 @@ class StudioChatSurface(StudioSurface):
                     c.update_conversation(identity, title=title)
             elif action == "archive-session":
                 item = c.conversations[identity]
-                c.update_conversation(identity, archived=not bool(item.get("archived_at") or item.get("archived")))
+                current = bool(item.get("archived_at") or item.get("archived"))
+                archived = args.get("archived", not current)
+                if type(archived) is bool and archived != current:
+                    c.update_conversation(identity, archived=archived)
             elif action == "delete-session":
                 c.remove_conversation(identity, True)
                 self._select(c.default_id)
@@ -416,6 +442,38 @@ class StudioChatSurface(StudioSurface):
 
         c.channel.send("conversation_item", {"id": identity, "item_id": item_id, "offset": offset,
                                              "limit": 32768}, done)
+
+    def _workspace_attachment(self, action: str, args: dict) -> None:
+        item_id, attachment_id = args.get("item_id"), args.get("attachment_id")
+        if not isinstance(item_id, str) or not isinstance(attachment_id, str):
+            return
+        if not any(item.get("id") == item_id and any(file.get("id") == attachment_id for file in item.get("attachments", ()))
+                   for item in self._items()):
+            return
+        identity = self.identity
+
+        def ready(data: dict[str, Any]) -> None:
+            if self.identity != identity or "_error" in data:
+                return
+            if data.get("unavailable"):
+                self._toast(data["unavailable"])
+                return
+            path = Path(data["local_path"])
+            if action == "attachment-open" and data.get("openable") is True:
+                opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            elif action == "attachment-reveal" and sys.platform == "win32":
+                explorer = QProcess()
+                explorer.setProgram(str(Path(os.environ.get("SystemRoot", "C:/Windows")) / "explorer.exe"))
+                explorer.setNativeArguments(f'/select,"{path}"')
+                result = explorer.startDetached()
+                opened = result[0] if isinstance(result, tuple) else result
+            else:
+                opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+            if not opened:
+                self._toast("系统未能打开这个文件位置。")
+
+        self.chat_coordinator.channel.send("workspace_attachment_path", {"conversation_id": identity,
+            "item_id": item_id, "attachment_id": attachment_id}, ready)
 
     def _records(self, selected: Any = None) -> None:
         c = self.chat_coordinator
@@ -449,20 +507,16 @@ class StudioChatSurface(StudioSurface):
                 c.set_grant(identity, tool, args["enabled"])
             return
         if action == "task-input":
-            content = args.get("text")
-            if not isinstance(content, str) or not content.strip():
+            content = args.get("text", "")
+            if not isinstance(content, str):
                 return
             if operation == "review_uncertain" and operation in review.get("available_actions", []):
                 verdict = args.get("verdict")
-                if verdict in {"unknown", "occurred", "not_occurred"}:
-                    c.channel.send(operation, {"task_id": identity, "verdict": verdict, "evidence": content},
-                                   lambda _: c.review(identity), mutation=True)
-            elif operation in {"task_answer", "task_append_requirement"}:
-                status = review.get("status")
-                if (operation == "task_answer" and status == "AwaitingInput") or (
-                        operation == "task_append_requirement" and status in ACTIVE_TASKS):
-                    c.channel.send(operation, {"task_id": identity, "content": content},
-                                   lambda _: c.review(identity), mutation=True)
+                if verdict in ("unknown", "occurred", "not_occurred"):
+                    c.review_uncertain(identity, verdict, content)
+            elif operation == "task_append_requirement" and content.strip() and review.get("status") in ACTIVE_TASKS:
+                c.channel.send(operation, {"task_id": identity, "content": content},
+                               lambda _: c.review(identity), mutation=True)
             return
         if operation not in review.get("available_actions", []):
             return
@@ -475,6 +529,7 @@ class StudioWindow(StudioChatSurface):
     privacy_cleared = Signal()
     maintenance_requested = Signal()
     profiles_requested = Signal()
+    settings_requested = Signal(str, dict, str)
     pet_requested = Signal()
 
     def __init__(self, bridge: Any, preferences: GuiPreferences) -> None:
@@ -490,9 +545,12 @@ class StudioWindow(StudioChatSurface):
         self._allow_close = False
         self._role_dirty = False
         self.setting_index = 0
+        self.startup_registration: StartupRegistration | None = None
         self._pending_route: tuple[str, str] | None = None
         self._data: dict[str, dict] = {}
+        self._settings_feedback: dict[str, Any] = {}
         self._load_versions: dict[str, int] = {}
+        self._workspace_saving = False
         self._asset_generation = 0
         self._asset_image: str | None = None
         self._asset_pending: dict = {}
@@ -518,11 +576,18 @@ class StudioWindow(StudioChatSurface):
     def _attach(self) -> None:
         super()._attach()
         self._appearance_changed()
+        if self._settings_feedback:
+            self.port.publish("settings-feedback", self._settings_feedback)
         if self._pending_route:
             self._show(*self._pending_route)
 
     def status_message(self, text: str) -> None:
         self.port.publish("state", {"state": self.lifecycle, "text": text})
+
+    def settings_feedback(self, setting: str, text: str, *, busy: bool = False, error: bool = False) -> None:
+        self._settings_feedback = {"setting": setting, "text": text, "busy": busy, "error": error}
+        if self.attached:
+            self.port.publish("settings-feedback", self._settings_feedback)
 
     def on_state_changed(self, state: str) -> None:
         if state == "Closed" and self.defer_closed:
@@ -549,6 +614,7 @@ class StudioWindow(StudioChatSurface):
         self._data.clear()
         self._load_versions.clear()
         self.operations.invalidate()
+        self._workspace_saving = False
         self._role_dirty = False
         self._asset_generation += 1
         self._asset_image = self._pet_preview_id = None
@@ -565,7 +631,8 @@ class StudioWindow(StudioChatSurface):
             self.port.publish("route", {"page": page, "setting": setting})
 
     def set_page(self, index: int) -> None:
-        self._show(PAGES[index], SETTINGS[self.setting_index] if index == 4 else "")
+        page = PAGES[index]
+        self._show(page, SETTINGS[self.setting_index] if page == "settings" else "")
 
     def show_settings(self, index: int) -> None:
         self.setting_index = index
@@ -639,13 +706,10 @@ class StudioWindow(StudioChatSurface):
                 self.operations.send(operation, parameters, lambda data: self._data_result("mobile", data, mobileOperation=operation))
         elif action == "pet":
             self.pet_requested.emit()
-        elif action in {"maintenance", "profiles", "backup", "restore"}:
-            if self.confirm_exit():
-                if action == "maintenance":
-                    self.maintenance_requested.emit()
-                else:
-                    self.profile_action = action
-                    self.profiles_requested.emit()
+        elif action == "inline-connection-save":
+            self._save_model_connection(args)
+        elif action in {"role-create", "role-switch", "role-rename", "role-delete", "backup", "restore"}:
+            self._profile_settings_action(action, args)
         elif action in {"role-dirty", "role-reverted"}:
             self._role_dirty = action == "role-dirty"
         elif action == "save-card":
@@ -656,10 +720,18 @@ class StudioWindow(StudioChatSurface):
             self._cleanup()
         elif action == "tool":
             self._tool(args.get("id"))
+        elif action in {"workspace-open", "workspace-pick"}:
+            self._workspace_action(action)
+        elif action == "workspace-edit-save":
+            self._save_workspace_edit(args.get("enabled"))
+        elif action == "reflection-settings-save":
+            self._save_reflection_settings(args)
         elif action in {"plugin-page", "plugin-option", "plugin-command"}:
             self._plugin(action, args)
         elif action in {"plan-chat", "memory-chat", "event"}:
             self._linked_action(action, args)
+        elif action in {"activity-source", "activity-message", "activity-adjust", "activity-stop"}:
+            self._activity_action(action, args.get("id"))
         elif action == "asset-pick":
             self._asset_pick(args.get("key"))
         elif action == "pet-slot" and args.get("key") in PET_EXPRESSIONS:
@@ -673,51 +745,158 @@ class StudioWindow(StudioChatSurface):
         elif action == "asset-discard":
             self._asset_discard()
 
+    def _apply_settings(self, setting: str, operation: str, params: dict, status: str, secret: str = "") -> None:
+        if self.lifecycle != "Ready" or self._settings_feedback.get("busy") or not self.confirm_exit():
+            return
+        self.setting_index = SETTINGS.index(setting)
+        self.settings_feedback(setting, status, busy=True)
+        self.settings_requested.emit(operation, params, secret)
+
+    def _save_model_connection(self, args: dict[str, Any]) -> None:
+        from urllib.parse import urlsplit
+        from deskpal.credentials import CredentialStoreError, WindowsCredentialStore
+        from deskpal.llm.errors import LLMError
+        from deskpal.llm.url_policy import validate_connection_url
+
+        current = self._data.get("model_connection", {})
+        revision = current.get("revision")
+        address, secret, model = args.get("base_url"), args.get("secret", ""), args.get("model", "")
+        if not isinstance(revision, str) or not all(isinstance(value, str) for value in (address, secret, model)):
+            return
+        try:
+            address = validate_connection_url(address.strip(), current["execution_location"])
+        except LLMError:
+            self.settings_feedback("model", "请输入有效的连接地址。", error=True)
+            return
+        model = model.strip()
+        if not current.get("model") and (not model or len(model) > 200 or current.get("model_locked")):
+            self.settings_feedback("model", "请填写可用的模型名称。", error=True)
+            return
+        if address != current["base_url"] and current.get("address_locked"):
+            self.settings_feedback("model", "连接地址由环境配置管理。", error=True)
+            return
+        old, new = urlsplit(current["base_url"]), urlsplit(address)
+        same_target = (old.scheme, old.hostname, old.port) == (new.scheme, new.hostname, new.port)
+        if current.get("requires_key") and not secret and (not current.get("credential_present") or not same_target):
+            self.settings_feedback("model", "请填写此连接地址对应的 API 密钥。", error=True)
+            return
+        values = {"base_url": address}
+        if current.get("enable_service"):
+            values["provider"] = "openai"
+        if not current.get("model"):
+            values["model"] = model
+        if secret:
+            try:
+                WindowsCredentialStore.validate_secret(secret)
+            except CredentialStoreError:
+                self.settings_feedback("model", "API 密钥格式无效。", error=True)
+                return
+            if current.get("credential_locked"):
+                self.settings_feedback("model", "API 密钥由环境配置管理。", error=True)
+                return
+            values["credential_mode"] = "system_vault"
+        self._apply_settings("model", "setup_save", {"values": values, "expected_revision": revision,
+            "credential_action": "replace" if secret else "keep"}, "正在保存并应用模型连接…", secret)
+
+    def _profile_settings_action(self, action: str, args: dict) -> None:
+        profiles = self._data.get("role_profiles", {})
+        current = profiles.get("selected_id")
+        identity = args.get("id")
+        known = any(item.get("id") == identity for item in profiles.get("profiles", []))
+        raw_name = args.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        if action in {"role-create", "role-rename", "restore"} and (not name or len(name) > 120):
+            return
+        status = "正在保存角色档案…"
+        setting = "role"
+        if action == "role-switch" and known and identity != current:
+            operation, params, status = "profile_select", {"profile_id": identity, "previous_profile": current}, "正在切换角色…"
+        elif action == "role-create":
+            operation, params = "profile_create", {"name": name}
+        elif action == "role-rename" and known:
+            operation, params = "profile_rename", {"profile_id": identity, "name": name}
+        elif action == "role-delete" and known and identity != current and args.get("confirmed") == "on":
+            operation, params = "profile_delete", {"profile_id": identity}
+        elif action == "backup" and current:
+            path, _ = QFileDialog.getSaveFileName(self, "导出当前角色备份", "Deskpal-backup.zip", "备份 (*.zip)")
+            if not path:
+                return
+            setting, operation, status = "data", "profile_backup", "正在导出备份…"
+            params = {"profile_id": current, "destination": path}
+        elif action == "restore":
+            path, _ = QFileDialog.getOpenFileName(self, "选择角色备份", "", "备份 (*.zip)")
+            if not path:
+                return
+            setting, operation, status = "data", "profile_restore", "正在恢复角色备份…"
+            params = {"name": name, "archive": path}
+        else:
+            return
+        self._apply_settings(setting, operation, params, status)
+
     def _data_result(self, key: str, value: dict, request: int = 0, **extra: Any) -> None:
         if "_error" not in value:
+            if key in {"plugins", "tools"}:
+                # QQ 暂不在桌面目录中展示，仍由原有后台配置管理。
+                plugin_key = "id" if key == "plugins" else "plugin_id"
+                value = {**value, "items": [item for item in value.get("items", []) if item.get(plugin_key) != "qq"]}
             self._data[key] = value
         self.port.publish("data", {"key": key, "value": value, "request": request, **extra})
 
     def _load(self, args: dict) -> None:
         key = args.get("key")
-        if key not in {"plans", "memory", "tools", "plugins", "role", "settings", "policy", "mobile"}:
+        if key == "startup":
+            self._startup_status()
+            return
+        if key not in {"plans", "activity", "memory", "tools", "plugins", "role", "settings", "policy", "mobile", "workspace",
+                       "reflection", "model_connection", "role_profiles"}:
+            return
+        if key == "workspace" and self._workspace_saving:
             return
         offset = args.get("offset", 0)
+        limit = args.get("limit", 50)
         request = args.get("request", 0)
-        if type(offset) is not int or offset < 0 or type(request) is not int:
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50 or type(request) is not int:
             return
         params: dict[str, Any] = {}
         operation = {"plugins": "plugins_catalog", "role": "interaction_snapshot", "settings": "settings", "mobile": "mobile_status",
-                     "policy": "notification_policy"}.get(key, "")
+                     "policy": "notification_policy", "workspace": "workspace_status", "reflection": "reflection_settings",
+                     "model_connection": "model_connection_settings", "role_profiles": "role_profiles"}.get(key, "")
         tab = args.get("tab", "")
         if key == "plans":
             if tab == "upcoming":
                 operation = "schedule_items"
-                params = {"source": "all", "status": "upcoming", "offset": offset, "limit": 50}
+                params = {"source": "all", "status": "upcoming", "offset": offset, "limit": limit}
             elif tab in {"ongoing", "completed"}:
                 operation = "tasks"
                 params = {"statuses": ACTIVE_TASKS if tab == "ongoing" else ["Completed"],
-                          "offset": offset, "limit": 50}
+                          "arrangements_only": True, "offset": offset, "limit": limit}
             else:
                 return
+        if key == "activity":
+            category = args.get("category", "all")
+            if tab not in ("pending", "recent") or category not in ("all", "chat", "reflection", "review"):
+                return
+            operation = "proactive_activity"
+            params = {"tab": tab, "category": category, "offset": offset, "limit": limit}
         if key == "memory":
             group = {"facts": "facts", "episodes": "episode", "buffer": "buffer"}.get(tab)
             query = args.get("query", "")
             if group is None or not isinstance(query, str) or len(query) > 200:
                 return
             operation = "memories"
-            params = {"group": group, "query": query, "offset": offset, "limit": 50}
+            params = {"group": group, "query": query, "offset": offset, "limit": limit}
         if key == "tools":
             operation = "tools_catalog"
             group = args.get("group", "all")
-            if not isinstance(group, str) or len(group) > 200:
+            if not isinstance(group, str) or len(group) > 200 or group == "qq":
                 return
             previous = self._data.get("tools", {})
-            cursors = previous.get("_cursors", {}) if previous.get("_group") == group else {}
+            cursors = previous.get("_cursors", {}) if (previous.get("_group"), previous.get("_limit")) == (group, limit) else {}
             cursor = cursors.get(offset) if offset else None
             if offset and cursor is None:
+                self._data_result("tools", {"_error": True}, request)
                 return
-            params = {"plugin_id": group if group != "all" else None, "cursor": cursor, "limit": 50}
+            params = {"plugin_id": group if group != "all" else None, "cursor": cursor, "limit": limit}
         version = self._load_versions.get(key, 0) + 1
         self._load_versions[key] = version
 
@@ -726,11 +905,83 @@ class StudioWindow(StudioChatSurface):
                 return
             if key == "tools" and "_error" not in data:
                 next_cursor = data.get("next_cursor")
-                data = {**data, "_group": group, "_cursors": {**cursors, offset + 50: next_cursor}}
+                data = {**data, "_group": group, "_limit": limit, "_cursors": {**cursors, offset + limit: next_cursor}}
             self._data_result(key, data, request)
 
         if self.operations.send(operation, params, done) is None:
             self._data_result(key, {"_error": True}, request)
+
+    def _workspace_action(self, action: str) -> None:
+        snapshot = self._data.get("workspace", {})
+        active = snapshot.get("active_path")
+        if not isinstance(active, str) or not active:
+            return
+        if action == "workspace-open":
+            if not Path(active).is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(active)):
+                self._toast("无法打开当前工作区文件夹，请检查目录是否可用。")
+            return
+        if self._workspace_saving or snapshot.get("environment_override") or not isinstance(snapshot.get("revision"), str):
+            return
+        path = QFileDialog.getExistingDirectory(self, "选择工作区文件夹", snapshot.get("configured_path") or active)
+        if not path:
+            return
+
+        self._workspace_saving = True
+        self._load_versions["workspace"] = self._load_versions.get("workspace", 0) + 1
+        self._data_result("workspace", {**snapshot, "saving": True})
+
+        def saved(data: dict[str, Any]) -> None:
+            self._workspace_saving = False
+            if "_error" in data:
+                self._data_result("workspace", snapshot)
+                self._load({"key": "workspace"})
+                return
+            self._data_result("workspace", data)
+            self._toast("新目录已保存，重启 Deskpal 后生效。" if data.get("restart_required") else "当前工作区目录已保存。")
+
+        if self.operations.send("workspace_save", {"path": path, "expected_revision": snapshot["revision"]}, saved) is None:
+            self._workspace_saving = False
+            self._data_result("workspace", snapshot)
+
+    def _save_workspace_edit(self, enabled: Any) -> None:
+        snapshot = self._data.get("workspace", {})
+        revision = snapshot.get("auto_edit_revision")
+        if self._workspace_saving or type(enabled) is not bool or type(revision) is not int:
+            return
+        self._workspace_saving = True
+        self._load_versions["workspace"] = self._load_versions.get("workspace", 0) + 1
+        self._data_result("workspace", {**snapshot, "saving": True})
+
+        def saved(data: dict[str, Any]) -> None:
+            self._workspace_saving = False
+            if "_error" in data:
+                self._data_result("workspace", snapshot)
+                self._load({"key": "workspace"})
+            else:
+                self._data_result("workspace", data)
+                coordinator = self.chat_coordinator
+                for task_id, review in tuple(coordinator.reviews.items()):
+                    if review.get("status") in {"Waiting", "NeedsReview"}:
+                        coordinator.review(task_id)
+
+        if self.operations.send("workspace_edit_save", {"enabled": enabled, "expected_revision": revision}, saved) is None:
+            self._workspace_saving = False
+            self._data_result("workspace", snapshot)
+
+    def _save_reflection_settings(self, args: dict[str, Any]) -> None:
+        if (set(args) != {"free_enabled", "interval_hours", "daily_limit"} or type(args["free_enabled"]) is not bool
+                or type(args["interval_hours"]) is not int or type(args["daily_limit"]) is not int):
+            return
+        self._load_versions["reflection"] = self._load_versions.get("reflection", 0) + 1
+
+        def saved(data: dict[str, Any]) -> None:
+            if "_error" not in data:
+                self._data_result("reflection", data, saved=True)
+                self._toast("自主思考频率已保存。")
+            else:
+                self._load({"key": "reflection"})
+
+        self.operations.send("reflection_settings_save", args, saved)
 
     def _save_card(self, value: Any) -> None:
         snapshot = self._data.get("role", {})
@@ -749,6 +1000,14 @@ class StudioWindow(StudioChatSurface):
 
     def _set_preference(self, args: dict) -> None:
         key, value = args.get("key"), args.get("value")
+        if key == "start_at_login":
+            if self.startup_registration is not None and type(value) is bool:
+                try:
+                    self.startup_registration.set_enabled(value)
+                except (ImportError, OSError):
+                    self._toast("自启动设置未保存，请检查 Windows 启动文件夹的访问权限后重试。")
+                self._startup_status()
+            return
         if key in {"quiet_start", "quiet_end", "quiet_enabled", "reminder_bypass"}:
             self._quiet(key, value)
             return
@@ -768,6 +1027,18 @@ class StudioWindow(StudioChatSurface):
             if not getattr(self.preferences, "set_" + key)(value):
                 self._toast("设置未保存，请重试。")
                 self._prefs()
+
+    def _startup_status(self) -> None:
+        registration = self.startup_registration
+        if registration is None:
+            self._data_result("startup", {"supported": False})
+            return
+        try:
+            enabled = registration.enabled()
+        except (ImportError, OSError):
+            self._data_result("startup", {"_error": True})
+        else:
+            self._data_result("startup", {"supported": True, "enabled": enabled})
 
     def _quiet(self, key: str, value: Any) -> None:
         existing = self._data.get("policy", {}).get("quiet")
@@ -882,6 +1153,35 @@ class StudioWindow(StudioChatSurface):
                         self.open_conversation(target)
             else:
                 self.navigate("task", identity)
+
+    def _activity_action(self, action: str, identity: Any) -> None:
+        if not isinstance(identity, str):
+            return
+        item = next((row for row in self._data.get("activity", {}).get("items", []) if row.get("id") == identity), None)
+        if item is None:
+            return
+        if action in {"activity-source", "activity-message"}:
+            link = item.get("source" if action == "activity-source" else "message")
+            if link and link.get("conversation_id"):
+                self.open_conversation(link["conversation_id"], link.get("task_id"))
+        elif action == "activity-stop":
+            expected = item.get("stop_status")
+            if expected in {"pending", "running", "blocked"} and item.get("attention_id"):
+                def stopped(data: dict) -> None:
+                    if "_error" not in data:
+                        self._toast("已停止周期跟进。")
+                    self.port.publish("activity-changed", {})
+
+                self.operations.send("attention_end", {"id": item["attention_id"], "expected_status": expected},
+                    stopped, mutation=True)
+        elif item.get("adjustable"):
+            target = self.chat_coordinator.default_id
+            if target:
+                current = self.chat_coordinator.draft(target).text
+                title = " ".join(item["title"].split())[:160]
+                draft = f"关于「{title}」，我想调整接下来的关注："
+                if self.chat_coordinator.edit_draft(target, current + "\n" + draft if current else draft):
+                    self.open_conversation(target)
 
     def _appearance_changed(self) -> None:
         profiles = self.chat_coordinator.appearance.profiles

@@ -31,7 +31,8 @@ class DocumentSearchTool:
     def spec(self) -> ToolSpec:
         return ToolSpec("document_search", "按文件名子串查找工作区文件，不跟随链接。", {
             "type": "object", "properties": {
-                "path": {"type": "string", "minLength": 1},
+                "path": {"type": "string", "minLength": 1,
+                         "description": "工作区内的相对目录。查根目录时省略 path 或填写 .，不要填写 /。"},
                 "query": {"type": "string", "default": ""},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
             }, "additionalProperties": False,

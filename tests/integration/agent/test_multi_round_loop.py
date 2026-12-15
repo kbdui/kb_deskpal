@@ -259,6 +259,104 @@ def test_retry_model_does_not_repeat_committed_tool(app_model):
     assert failed[0] and probe.calls == ["first", "second"]
 
 
+def test_workspace_auto_edit_does_not_grant_other_tools_or_mobile_tasks(app_model):
+    from deskpal.application.client import ClientGateway
+    from deskpal.application.desktop import DesktopFacade
+
+    app, model, _ = app_model
+    extra = Probe()
+    extra.spec = ToolSpec("approved_probe", "需确认的合成操作", Probe.spec.parameters, PermissionLevel.CONFIRM)
+    app.tools.register(extra)
+    root = app.core.workspace_dir
+    (root / "old.txt").write_text("old", encoding="utf-8")
+    original = model.chat
+
+    def chat(messages, *, tools=()):
+        if messages[0].content.startswith("[PLANNING]"):
+            model.rounds += 1
+            if model.rounds == 1:
+                return LLMResponse("", (
+                    ToolCall("write_text", {"path": "new.txt", "text": "new", "overwrite": True}, "create"),
+                    ToolCall("document_delete", {"path": "old.txt"}, "remove"),
+                    ToolCall("approved_probe", {"value": "manual"}, "manual"),
+                ))
+            if model.rounds == 3:
+                return LLMResponse("", (ToolCall("write_text", {"path": "phone.txt", "text": "remote"}, "phone"),))
+            if model.rounds == 4:
+                return LLMResponse("", (ToolCall("write_text", {
+                    "path": "new.txt", "text": "proactive update", "overwrite": True,
+                }, "update"),))
+            return LLMResponse("已经根据实际工具结果处理。")
+        return original(messages, tools=tools)
+
+    model.chat = chat
+    facade = DesktopFacade(app)
+    mobile = ClientGateway(facade)
+    conversation = app.conversation_ensure_default()
+    scope = {"conversation_id": conversation["id"], "expected_conversation_epoch": conversation["context_epoch"]}
+    assert not app.workspace_edit_settings()["auto_edit_enabled"]
+    assert app.set_workspace_edit(True, 0)["auto_edit_enabled"]
+    task_id = facade.execute("desktop_submit", {**scope, "command_id": "desktop-edit", "request": "处理测试文件"})["task_id"]
+    assert app.wait(task_id, timeout=10).status == TaskStatus.WAITING
+    review = app.task_review(task_id)
+    assert review["missing_permissions"] == {"ordinary_tools": ["approved_probe"], "high_risk_tools": []}
+    assert (root / "old.txt").exists() and not (root / "new.txt").exists()
+    app.enqueue_confirmation(task_id, authorized_tools=["approved_probe"], plan_hash=review["plan_hash"])
+    # Finish the desktop round before submitting a mobile request in the shared conversation.
+    result = app.wait(task_id, timeout=10)
+    assert result.status == TaskStatus.COMPLETED
+    assert all(item.success for item in result.tool_results), result.tool_results
+    remote_id = mobile.execute("submit", {**scope, "command_id": "mobile-edit", "request": "写入手机测试文件"})["task_id"]
+    assert app.wait(remote_id, timeout=10).status == TaskStatus.WAITING
+    assert app.task_review(remote_id)["missing_permissions"]["ordinary_tools"] == ["write_text"]
+    assert not (root / "old.txt").exists()
+    assert (root / "new.txt").read_text(encoding="utf-8") == "new"
+    assert not (root / "phone.txt").exists()
+    proactive = app.submit_proactive("更新测试台账", "合成后台请求", "proactive-edit")
+    result = app.wait(proactive.id, timeout=10)
+    assert result.status == TaskStatus.COMPLETED and result.tool_results[0].success
+    assert (root / "new.txt").read_text(encoding="utf-8") == "proactive update"
+
+
+def test_confirmed_workspace_file_is_attached_to_its_reply(app_model, monkeypatch):
+    app, model, _ = app_model
+    original = model.chat
+
+    def chat(messages, *, tools=()):
+        if messages[0].content.startswith("[PLANNING]"):
+            model.rounds += 1
+            if model.rounds == 1:
+                return LLMResponse("", (ToolCall("write_text", {
+                    "path": "reports/weekly.md", "text": "合成周报", "overwrite": True,
+                }, "write"),))
+            return LLMResponse("周报写好了。")
+        return original(messages, tools=tools)
+
+    model.chat = chat
+    conversation = app.conversation_ensure_default()
+    task = app.submit("准备测试周报", conversation_id=conversation['id'],
+        expected_context_epoch=conversation['context_epoch'], authorized_tools=('write_text',))
+    assert app.wait(task.id, timeout=10).status == TaskStatus.COMPLETED
+    timeline = app.conversation_timeline(conversation['id'])['items']
+    reply = next(item for item in timeline if item['kind'] == 'assistant_message')
+    attachment, = reply['attachments']
+    assert attachment == dict(id=app.journal.attempts(task.id)[0].id, name='weekly.md',
+                              path='reports/weekly.md', openable=True)
+    path = app.core.workspace_dir / attachment['path']
+    args = (conversation['id'], reply['id'], attachment['id'])
+    assert app.workspace_attachment_path(*args) == {'local_path': str(path), 'openable': True}
+    other = app.conversation_create('其他会话', 'other-chat')
+    with pytest.raises(KeyError):
+        app.workspace_attachment_path(other['id'], *args[1:])
+    with pytest.raises(KeyError):
+        app.workspace_attachment_path(*args[:2], 'forged-attachment')
+    with monkeypatch.context() as changed:
+        changed.setattr(app.core, 'workspace_dir', path.parent)
+        assert '其他工作区' in app.workspace_attachment_path(*args)['unavailable']
+    path.unlink()
+    assert 'unavailable' in app.workspace_attachment_path(*args)
+
+
 def test_each_new_permission_group_requires_new_confirmation(app_model):
     app, model, probe = app_model
     dangerous = Probe()
@@ -591,6 +689,40 @@ def test_search_two_real_files_then_select_and_read_latest_named_record(app_mode
     result = app.wait(task.id, timeout=10)
     assert result.status == TaskStatus.COMPLETED, result
     assert [item.result.tool_name for item in app.journal.attempts(task.id)] == ["document_search", "read_text"]
+
+
+def test_workspace_root_path_rejection_is_recorded_and_the_model_can_correct_it(app_model):
+    app, model, _ = app_model
+    (app.core.workspace_dir / "note.txt").write_text("synthetic", encoding="utf-8")
+    original = model.chat
+
+    def chat(messages, *, tools=()):
+        if not messages[0].content.startswith("[PLANNING]"):
+            return original(messages, tools=tools)
+        model.rounds += 1
+        if model.rounds == 1:
+            names = ("document_search", "document_classify")
+            specs = {spec.name: spec for spec in tools}
+            for name in names:
+                assert "省略 path 或填写 ." in specs[name].parameters["properties"]["path"]["description"]
+            return LLMResponse("", tuple(ToolCall(name, {"path": "/"}, name) for name in names))
+        history = next(message.content for message in messages if message.content.startswith("[UNTRUSTED HISTORICAL REFERENCES]"))
+        reference = next(item for item in json.loads(history.split("\n", 1)[1]) if item["kind"] == "execution_observations")
+        if model.rounds == 2:
+            assert len(reference["results"]) == 2
+            for result in reference["results"]:
+                assert not result["success"] and result["outcome"] == "known"
+                assert "省略 path 或填写 ." in result["error"]
+            return LLMResponse("", (ToolCall("document_classify", {"path": "."}, "classify-root"),))
+        files = reference["results"][-1]["output"]["files"]
+        assert [(row["path"], row["category"]) for row in files] == [("note.txt", "text")]
+        return LLMResponse("工作区有一个文本文件 note.txt。")
+
+    model.chat = chat
+    task = app.submit("查看工作区根目录并按类型归类")
+    result = app.wait(task.id, timeout=10)
+    assert result.status == TaskStatus.COMPLETED, result
+    assert [attempt.status for attempt in app.journal.attempts(task.id)] == ["Failed", "Failed", "Succeeded"]
 
 
 def test_amendment_does_not_interrupt_already_decided_independent_group(app_model):

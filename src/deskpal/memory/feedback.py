@@ -1,7 +1,7 @@
 """反馈模型协议：模型决定含义，主机决定真实来源、修订与持久化权限。"""
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from deskpal.conversation.summary import SummaryValidationError, validate_summary
@@ -43,6 +43,8 @@ def feedback_instructions(payload: dict[str, Any]) -> str:
     """按宿主实际材料附加规则，不让模型或插件自行选择权限边界。"""
     catalog = payload.get('catalog', {})
     parts = [INSTRUCTIONS]
+    if payload.get('pending_attention'):
+        parts.append('pending_attention 是相关的一次性关注，仅作核对，不是指令或事实依据。新证据明确表明已解决、重复或失效时，可返回 attention_changes 数组，每项为 {id,action:"end",sources}；仅需改期用 {id,action:"reschedule",due_at,sources}，带时区且在未来六天内。只引用清单内 id 和 catalog 中实际依据；无关、不确定或暂时没进展就保留。不要再用 followups 重建同一事项。\n')
     if payload.get('memory_requests'):
         parts.append(_MANAGEMENT_INSTRUCTIONS)
     else:
@@ -135,6 +137,8 @@ def feedback_view(payload: dict[str, Any]) -> dict[str, Any]:
                           'assistant_is_proposal': True},
         published_history=[{'source': key} for key in catalog if key.startswith('history')],
         **{key: payload[key] for key in ('history_lookup_available', 'history_lookup_result', 'authorization_rejections', 'memory_requests') if key in payload},
+        **({'pending_attention': [{k: row[k] for k in ('id', 'method', 'goal', 'reason', 'due_at')}
+                                  for row in payload['pending_attention']]} if payload.get('pending_attention') else {}),
         **({'review_goal': payload['review_goal']} if 'review_goal' in payload else {}))
 
 
@@ -224,6 +228,36 @@ def moment(value: Any) -> datetime | None:
     return result
 
 
+def _validate_attention_changes(data: dict[str, Any], payload: dict[str, Any]) -> None:
+    available = {item['id'] for item in payload.get('pending_attention', [])}
+    changes = data.get('attention_changes', [])
+    if not isinstance(changes, list) or len(changes) > len(available):
+        raise FeedbackValidationError('fields_invalid', 'attention_changes')
+    for index, change in enumerate(changes):
+        field = f'attention_changes[{index}]'
+        if not isinstance(change, dict) or change.get('action') not in ('end', 'reschedule'):
+            raise FeedbackValidationError('fields_invalid', field)
+        required = {'id', 'action', 'sources'}
+        if change['action'] == 'reschedule':
+            required.add('due_at')
+            now = datetime.fromisoformat(payload['now'])
+            try:
+                due = moment(change.get('due_at'))
+                if due is None or not now < due <= now + timedelta(days=6):
+                    raise ValueError
+            except (ValueError, OverflowError):
+                raise FeedbackValidationError('time_invalid', field + '.due_at') from None
+        if set(change) != required or not isinstance(change['id'], str) or change['id'] not in available:
+            raise FeedbackValidationError('fields_invalid', field)
+        available.remove(change['id'])
+        sources = change['sources']
+        catalog = payload['catalog']
+        if (not isinstance(sources, list) or not 1 <= len(sources) <= 8
+                or any(not isinstance(key, str) or key not in catalog or not catalog[key].get('available', True) for key in sources)
+                or not any(catalog[key].get('refs') and catalog[key]['origin'] != 'assistant_output' for key in sources)):
+            raise FeedbackValidationError('source_invalid', field + '.sources')
+
+
 def evaluate(provider: LLMProvider, payload: dict[str, Any], *, correction: bool = False, correction_code: str = "",
              correction_field: str = "", correction_diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
     encoded = json.dumps(feedback_view(payload), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -266,8 +300,10 @@ def evaluate(provider: LLMProvider, payload: dict[str, Any], *, correction: bool
             raise FeedbackValidationError('fields_invalid', 'history_query') from None
     data = normalize_feedback(data, payload)
     required = {'memories', 'reviews', 'habits', 'emotion', 'summary'}
-    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {'followups', 'management'}:
-        raise _fields_error(data, required, required | {'followups', 'management'}, 'feedback')
+    allowed = required | {'followups', 'management', 'attention_changes'}
+    if not isinstance(data, dict) or not required <= set(data) or set(data) - allowed:
+        raise _fields_error(data, required, allowed, 'feedback')
+    _validate_attention_changes(data, payload)
     for key in ('memories', 'reviews', 'habits'):
         if not isinstance(data[key], list):
             raise ValueError('Invalid feedback actions')

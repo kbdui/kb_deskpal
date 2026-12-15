@@ -65,6 +65,7 @@ class BuiltinToolManager:
         self._plugins: dict[str, PluginManifest] = {}
         self._result_observer: Callable[[str, ToolResult], None] | None = None
         self._channel_policy: Callable[[str, ToolCall], bool | None] | None = None
+        self.workspace_preapproved: Callable[[str, str], bool] | None = None
 
     def set_channel_policy(self, policy: Callable[[str, ToolCall], bool | None]) -> None:
         if self._channel_policy is not None:
@@ -162,7 +163,11 @@ class BuiltinToolManager:
         if self._channel_policy is not None and self._channel_policy(context.task_id, call) is True:
             return  # 可信渠道已逐次核对当前预授权；不等待桌面审批。
         try:
-            self._sandbox.check_permission(_copy_spec(entry.spec), context)
+            spec = _copy_spec(entry.spec)
+            if (entry.plugin_id == FILES.id and self.workspace_preapproved is not None
+                    and self.workspace_preapproved(context.task_id, call.name)):
+                spec = replace(spec, permission_level=PermissionLevel.AUTOMATIC)
+            self._sandbox.check_permission(spec, context)
         except (PermissionDenied, PathViolation) as exc:
             self._log.record("permission_checked", context.task_id,
                              {"tool_name": entry.spec.name, "call_id": call.call_id, "allowed": False})

@@ -22,6 +22,8 @@ from .schema_v6 import migrate_schema_5, validate as validate_schema_6
 from .schema_v7 import migrate_schema_6, validate as validate_schema_7
 from .schema_v8 import migrate_schema_7, validate as validate_schema_8
 from .schema_v9 import migrate_schema_8, validate as validate_schema_9
+from .schema_v11 import migrate_schema_10, validate as validate_schema_11
+from .schema_v10 import migrate_schema_9, validate as validate_schema_10
 
 
 def canonical(value: Any) -> str:
@@ -106,6 +108,8 @@ class WorkflowStore:
                         migrate_schema_7(conn)
                     if rows[0][0] <= 8:
                         migrate_schema_8(conn)
+                    if rows[0][0] <= 9:
+                        migrate_schema_9(conn)
                 else:
                     tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
                     if tables:
@@ -120,14 +124,19 @@ class WorkflowStore:
                     migrate_schema_6(conn)
                     migrate_schema_7(conn)
                     migrate_schema_8(conn)
+                    migrate_schema_9(conn)
+                if not exists or rows[0][0] <= 10:
+                    migrate_schema_10(conn)
                 for statement in _PRESENTATION_INDEXES:
                     conn.execute(statement)
                 validate_schema_4(conn)
-                validate_schema_5(conn)
+                validate_schema_5(conn, attention_extensions=frozenset({'repeat_hours'}))
                 validate_schema_6(conn)
                 validate_schema_7(conn)
                 validate_schema_8(conn)
                 validate_schema_9(conn)
+                validate_schema_10(conn)
+                validate_schema_11(conn)
                 # A previous process cannot know whether a reserved request was
                 # sent. Its slot remains consumed and recovery never retries it.
                 conn.execute("UPDATE model_call_diagnostic SET finished_at=?,metadata=json_set(metadata,'$.error_code','interrupted') "

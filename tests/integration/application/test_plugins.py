@@ -26,7 +26,7 @@ def test_schedule_plugin_tool_event_page_and_restart(tmp_path):
     with create_application(config) as app:
         facade = DesktopFacade(app)
         plugins = {entry["id"]: entry for entry in facade.execute("plugins_catalog", {})["items"]}
-        assert set(plugins) == {"general", "workspace", "screen", "schedule", "agent"}
+        assert set(plugins) == {"general", "workspace", "screen", "schedule", "agent", "qq"}
         grouped = [tool for group in plugins.values() for tool in group["tool_ids"]]
         assert len(grouped) == len(set(grouped))
         assert set(grouped) == {tool.name for tool in app.tools.list_tools()}
@@ -100,14 +100,31 @@ def test_workflow_seven_upgrades_to_plugin_storage_without_losing_data(tmp_path)
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE plugin_state")
         db.execute("DROP TABLE plugin_event")
+        db.execute("DROP TABLE conversation_exchange")
+        db.execute("ALTER TABLE attention DROP COLUMN repeat_hours")
         db.execute("UPDATE schema_version SET version=7")
         db.execute("UPDATE privacy_control SET epoch=7 WHERE id=1")
     store = WorkflowStore(path)
     try:
         with store.read_connection() as db:
-            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == 8
+            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == 11
             assert db.execute("SELECT epoch FROM privacy_control").fetchone()[0] == 7
             assert db.execute("SELECT COUNT(*) FROM plugin_state").fetchone()[0] == 0
     finally:
         store.close()
     assert len(list(tmp_path.glob("workflow.sqlite3.schema-7-*.backup"))) == 1
+
+
+def test_lifecycle_failure_is_local_and_close_still_runs(tmp_path):
+    from deskpal.plugins.runtime import PluginRuntime
+    from deskpal.plugins.manifest import GENERAL, FILES
+    runtime=PluginRuntime(None,[GENERAL, FILES])
+    calls=[]
+    def fail():
+        raise ValueError('private')
+    runtime.register_lifecycle(GENERAL.id,start=fail,idle=lambda:calls.append('disabled'),close=lambda:calls.append('closed'))
+    runtime.register_lifecycle(FILES.id,idle=lambda:calls.append('ok'))
+    for name in ('start','idle','close'):
+        runtime.dispatch(name)
+    assert calls==['ok','closed']
+    assert runtime.diagnostics()=={GENERAL.id+'.start':'ValueError'}

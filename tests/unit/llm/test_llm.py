@@ -141,6 +141,20 @@ def test_invalid_output_fails_with_sanitized_error(body):
     assert FAKE_KEY not in "".join(traceback.format_exception(error.type, error.value, error.tb))
 
 
+@pytest.mark.parametrize("body,code", [
+    (text_response(" "), "empty_output"),
+    ({"output": [{"type": "message", "content": [{"type": "refusal", "refusal": FAKE_KEY}]}]}, "refusal"),
+    ({"incomplete_details": {"reason": "content_filter"}, "output": []}, "content_filtered"),
+    ({"incomplete_details": {"reason": "max_output_tokens"}, "output": []}, "output_limit"),
+])
+def test_model_error_categories_are_safe_to_log(body, code):
+    from deskpal.llm.diagnostics import failure
+
+    with pytest.raises(LLMError) as caught:
+        provider(MockTransport(body)).chat(USER)
+    assert failure(caught.value) == {"error_code": code}
+
+
 @pytest.mark.parametrize("arguments", ["[]", "null", "3", '"text"', "not-json",
                                         '{"x":NaN}', '{"x":Infinity}', '{"x":1,"x":2}',
                                         '{"nested":{"x":1,"x":2}}', {"text": "x"}])
