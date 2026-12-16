@@ -1,0 +1,37 @@
+pragma Singleton
+import QtQuick
+QtObject {
+    property string mode: "system"
+    readonly property bool dark: mode === "dark" || (mode !== "light" && Qt.styleHints.colorScheme === Qt.Dark)
+    readonly property color base: dark ? "#202124" : "#ffffff"
+    readonly property color canvas: dark ? "#191a1d" : "#f5f6f9"
+    readonly property color line: dark ? "#3c3e44" : "#e2e5ec"
+    readonly property color ink: dark ? "#f2f3f6" : "#20232d"
+    readonly property color muted: dark ? "#b4b7c1" : "#61687a"
+    readonly property color accent: dark ? "#b2acff" : "#534dc8"
+    readonly property color tint: dark ? "#383654" : "#ecebfd"
+    readonly property color danger: dark ? "#ffaaa7" : "#b42c3a"
+    readonly property int radius: 7
+    property bool compact:false
+    readonly property int gap: compact?7:12
+    function describe(obj,level=0) {
+        if(obj===null || obj===undefined) return ""
+        if(typeof obj==="boolean") return obj?"是":"否"
+        if(typeof obj==="string" && obj.startsWith("{")) {
+            try { let v=JSON.parse(obj); if(v.type==="memory_evidence") return v.content } catch(e) {}
+        }
+        if(typeof obj!=="object") return String(obj)
+        if(level>8) return desktop.details(obj)
+        let names={content:"内容",path:"路径",query:"查找",limit:"数量上限",title:"标题",name:"名称",reason:"原因",description:"说明",start_at:"开始",end_at:"结束",due_at:"时间",text:"正文",items:"结果",message:"消息",value:"值",success:"成功"}
+        if(Array.isArray(obj)) return obj.map((x,i)=>(i+1)+". "+describe(x,level+1)).join("\n")
+        return Object.entries(obj).map(([k,v])=>(names[k]||k)+" · "+describe(v,level+1)).join("\n")
+    }
+    function status(s) {
+        return ({Created:"排队中", Planning:"正在规划", Running:"进行中", Waiting:"待确认",
+            NeedsReview:"待复核", AwaitingInput:"待补充", Paused:"已暂停", Completed:"已完成",
+            Failed:"未完成", Cancelled:"已取消", Uncertain:"结果待核实", Succeeded:"已完成",
+            Started:"执行中", Prepared:"待执行", archived:"已归档", deleted:"已遗忘",
+            due:"已到期", upcoming:"即将到来", pending:"等待中", scheduled:"已安排",
+            accepted:"已采用", candidate:"待确认", disputed:"待确认"})[s] || s || ""
+    }
+}

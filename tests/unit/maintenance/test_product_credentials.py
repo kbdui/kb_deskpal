@@ -16,7 +16,7 @@ REF = "Deskpal/LLM/" + "a" * 32
 @pytest.fixture(autouse=True)
 def isolated_credential_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
-        if name.startswith("DESKPAL_") or name == "OPENAI_API_KEY":
+        if name.startswith("DESKPAL_") or name == "DEEPSEEK_API_KEY":
             monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path)
 
@@ -41,7 +41,7 @@ def test_credential_validation_is_fixed_and_safe(secret: str) -> None:
 
 def test_hermetic_config_and_offline_override_never_read_vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "deskpal.toml"
-    path.write_text(f'[llm]\nprovider="openai"\nmodel="example"\ncredential_ref="{REF}"\n', encoding="utf-8")
+    path.write_text(f'[llm]\nprovider="openai"\nmodel="deepseek-flash"\nbase_url="https://api.deepseek.com"\napi_key_env="DEEPSEEK_API_KEY"\ncredential_ref="{REF}"\n', encoding="utf-8")
     def forbidden(*args: object) -> str:
         raise AssertionError("vault must not be read")
     monkeypatch.setattr(WindowsCredentialStore, "read", forbidden)
@@ -53,21 +53,21 @@ def test_hermetic_config_and_offline_override_never_read_vault(tmp_path: Path, m
     result = load_config(path, environ={}, provider_override="offline")
     assert result.llm.api_key == ""
     assert result.llm.ready and not result.llm.is_cloud
-    assert load_config(path, environ={"OPENAI_API_KEY": "fake-env"}).llm.api_key == "fake-env"
+    assert load_config(path, environ={"DEEPSEEK_API_KEY": "fake-env"}).llm.api_key == "fake-env"
 
 
 def test_environment_precedes_vault_and_repr_hides_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "deskpal.toml"
-    path.write_text(f'[llm]\nprovider="openai"\nmodel="example"\ncredential_ref="{REF}"\n', encoding="utf-8")
+    path.write_text(f'[llm]\nprovider="openai"\nmodel="deepseek-flash"\nbase_url="https://api.deepseek.com"\napi_key_env="DEEPSEEK_API_KEY"\ncredential_ref="{REF}"\n', encoding="utf-8")
     calls: list[str] = []
     def read(self: WindowsCredentialStore, reference: str) -> str:
         calls.append(reference)
         return "fake-vault-secret"
     monkeypatch.setattr(WindowsCredentialStore, "read", read)
-    monkeypatch.setenv("OPENAI_API_KEY", "fake-environment-secret")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake-environment-secret")
     assert load_config(path).llm.api_key == "fake-environment-secret"
     assert not calls
-    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.delenv("DEEPSEEK_API_KEY")
     config = load_config(path)
     assert config.llm.api_key == "fake-vault-secret"
     assert calls == [REF]
@@ -81,7 +81,7 @@ def test_setup_secret_stored_only_in_fake_vault_and_new_ref_rolled_back(tmp_path
     monkeypatch.setattr(WindowsCredentialStore, "read", lambda self, ref: stored.get(ref))
     monkeypatch.setattr(WindowsCredentialStore, "delete", lambda self, ref: stored.pop(ref, None))
     service = SetupService(tmp_path / "deskpal.toml")
-    state = service.save({"provider": "openai", "model": "example"}, expected_revision="missing",
+    state = service.save({"provider": "deepseek"}, expected_revision="missing",
                          credential_secret="fake-vault-only")
     old_ref = state["values"]["credential_ref"]
     assert stored[old_ref] == "fake-vault-only"

@@ -249,7 +249,7 @@ def test_default_transport_refuses_redirect_before_following_credentials(monkeyp
     monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
     with pytest.raises(LLMError):
         OpenAILLMProvider(model="test-model", api_key=FAKE_KEY).chat(USER)
-    assert visited == ["https://api.openai.com/v1/responses"]
+    assert visited == ["https://api.deepseek.com/responses"]
 
 
 @pytest.mark.parametrize("command,name,arguments", [

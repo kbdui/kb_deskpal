@@ -280,6 +280,14 @@ class ApplicationBridge(QObject):
             self._pending[request_id] = command
             if read_key:
                 self._read_keys[read_key] = request_id
+            # A connection probe may wait on the network. Keep both chat and GUI reads responsive.
+            if operation == "model_connection_test":
+                if any(c.operation == operation and c is not command for c in self._pending.values()):
+                    self._finish(command)
+                    self._reject(request_id, operation, generation, "Busy", "正在测试连接。")
+                else:
+                    Thread(target=self._run, args=(command,), name="deskpal-model-probe", daemon=True).start()
+                return request_id
             lane = self._controls if operation in CONTROL_OPERATIONS else self._reads if operation in READ_OPERATIONS else self._commands
             try:
                 lane.put_nowait(command)
@@ -402,6 +410,11 @@ class ApplicationBridge(QObject):
                     self._mobile.reject_new()
             elif command.operation in {"workspace_status", "workspace_save", "workspace_edit_save"}:
                 data = self._workspace_command(command.operation, command.parameters)
+            elif command.operation == "model_connection_test":
+                from deskpal.llm.providers import verify_connection
+                if self._app is None or command.parameters != {"confirm": True}:
+                    raise ValueError("Invalid connection test")
+                data = {"verified": verify_connection(self._app.config.llm)}
             elif command.operation in {"model_connection_settings", "role_profiles"}:
                 data = self._settings_snapshot(command.operation, command.parameters)
             elif command.operation == "workspace_attachment_path":
@@ -458,16 +471,9 @@ class ApplicationBridge(QObject):
         if operation == "role_profiles":
             from deskpal.application.profiles import ProfileService
             return ProfileService(self._workspace_config_path).execute("profile_list", {})
-        from deskpal.maintenance.setup import SetupService
+        from deskpal.maintenance.setup import SetupService, connection_summary
         status = SetupService(self._workspace_config_path).inspect()
-        llm = self._app.config.llm
-        locked = {field for field, source in status["sources"].items() if source in {"environment", "dotenv"}}
-        return {"base_url": llm.base_url, "model": llm.model, "revision": status["revision"],
-                "execution_location": llm.execution_location, "requires_key": llm.credential_mode != "none",
-                "credential_present": bool(llm.api_key), "configured": llm.ready,
-                "enable_service": status["values"]["provider"] == "offline" and "provider" not in locked,
-                "address_locked": "base_url" in locked, "model_locked": "model" in locked,
-                "credential_locked": bool({"credential_mode", "credential_ref"} & locked)}
+        return connection_summary(status, self._app.config.llm)
 
     def _workspace_command(self, operation: str, parameters: dict[str, Any]) -> dict[str, Any]:
         # This is a desktop-only command, outside the model and mobile gateways.

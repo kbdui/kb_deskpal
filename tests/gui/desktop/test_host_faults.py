@@ -13,7 +13,7 @@ from deskpal.application.instance import InstanceLock, InstanceLockError
 from deskpal.config import load_config
 from deskpal.gui.channel import Channel
 from deskpal.gui.host import DesktopHost
-from tests.support.studio import edit_draft, evaluate
+from tests.support.studio import edit_draft, named, visible_text
 from deskpal.gui.preferences import GuiPreferences
 from deskpal.llm.errors import LLMError
 from deskpal.memory.contracts import EmbeddingManifest
@@ -86,7 +86,7 @@ def assert_responsive(qtbot, host, ticks):
     before = len(ticks)
     edit_draft(qtbot, host.window, "responsive")
     qtbot.waitUntil(lambda: len(ticks) >= before + 5, timeout=1500)
-    assert "responsive" in evaluate(qtbot, host.window, "document.querySelector('[data-form=message] textarea').value")
+    assert "responsive" in named(host.window, "composer").property("text")
     assert "responsive" in host.window.chat_coordinator.draft(host.window.identity).text
 
 
@@ -238,8 +238,7 @@ def test_synthetic_provider_failure_is_visible_and_host_recovers(qtbot, tmp_path
             assert failed["attempts"] == []
             host.window.navigate("task", task["task_id"])
             # 用户看到可理解的失败说明；原始 provider 异常保留在内部执行记录。
-            qtbot.waitUntil(lambda: evaluate(qtbot, host.window,
-                "document.querySelector('.ds-thread')?.innerText.includes('未能完成')") is True,
+            qtbot.waitUntil(lambda: "未能完成" in visible_text(host.window),
                 timeout=5000)
             assert host.window.route == "chat"
             assert host.window.identity == conversation_id

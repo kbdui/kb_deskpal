@@ -17,7 +17,8 @@ from urllib.parse import urlsplit
 from dotenv import dotenv_values
 
 from deskpal.application.instance import InstanceLock, InstanceLockError
-from deskpal.config import AppConfig, load_config
+from deskpal.config import (AppConfig, LLMConfig, DEEPSEEK_KEY_ENV, DEEPSEEK_MODEL, DEEPSEEK_URL,
+                            deepseek_connection, legacy_connection, load_config)
 from deskpal.credentials import CredentialStoreError, WindowsCredentialStore
 from deskpal.llm.errors import LLMError
 from deskpal.llm.url_policy import validate_base_url
@@ -26,15 +27,26 @@ from deskpal.memory.cache_lock import CacheLease, CacheLeaseError
 from .cache import _safe
 from .errors import MaintenanceError, message_for
 
+def connection_summary(status: Mapping[str, Any], llm: LLMConfig) -> dict[str, Any]:
+    """Only non-secret active connection information may reach the settings controls."""
+    locked = {field for field, source in status["sources"].items() if source in {"environment", "dotenv"}}
+    return {"model": DEEPSEEK_MODEL, "revision": status["revision"],
+            "configured": llm.supported and llm.ready, "offline": llm.provider == "offline",
+            "unsupported": not llm.supported and llm.provider != "offline",
+            "credential_source": llm.credential_source,
+            "credential_locked": bool({"credential_mode", "credential_ref"} & locked)
+                or (not llm.supported and bool({"provider", "execution_location", "model", "base_url"} & locked))}
+
+
 FIELDS = {
-    "provider": ("llm", "provider", "openai", "DESKPAL_LLM_PROVIDER"),
+    "provider": ("llm", "provider", "deepseek", "DESKPAL_LLM_PROVIDER"),
     "execution_location": ("llm", "execution_location", "cloud", "DESKPAL_LLM_EXECUTION_LOCATION"),
     "protocol": ("llm", "protocol", "responses", "DESKPAL_LLM_PROTOCOL"),
     "credential_mode": ("llm", "credential_mode", "system_vault", "DESKPAL_LLM_CREDENTIAL_MODE"),
     "request_use_default": ("llm", "request_use_default", True, "DESKPAL_LLM_REQUEST_USE_DEFAULT"),
-    "model": ("llm", "model", "", "DESKPAL_LLM_MODEL"),
-    "base_url": ("llm", "base_url", "https://api.openai.com/v1", "DESKPAL_LLM_BASE_URL"),
-    "api_key_env": ("llm", "api_key_env", "OPENAI_API_KEY", "DESKPAL_LLM_API_KEY_ENV"),
+    "model": ("llm", "model", DEEPSEEK_MODEL, "DESKPAL_LLM_MODEL"),
+    "base_url": ("llm", "base_url", DEEPSEEK_URL, "DESKPAL_LLM_BASE_URL"),
+    "api_key_env": ("llm", "api_key_env", DEEPSEEK_KEY_ENV, "DESKPAL_LLM_API_KEY_ENV"),
     "credential_ref": ("llm", "credential_ref", "", "DESKPAL_LLM_CREDENTIAL_REF"),
     "timeout_seconds": ("llm", "timeout_seconds", 30.0, "DESKPAL_LLM_TIMEOUT_SECONDS"),
     "expression_output_format": ("llm", "expression_output_format", "prompt", "DESKPAL_LLM_EXPRESSION_OUTPUT_FORMAT"),
@@ -239,8 +251,12 @@ class SetupService:
             llm_raw = raw.get("llm", {})
             if not isinstance(llm_raw, dict):
                 llm_raw = {}
+            legacy = legacy_connection(llm_raw)
             for name, (section, key, default, _) in FIELDS.items():
-                if name == "credential_mode" and "provider" in llm_raw:
+                if legacy:
+                    default = {"base_url": "https://api.openai.com/v1", "model": "",
+                               "api_key_env": "OPENAI_API_KEY"}.get(name, default)
+                if name == "credential_mode" and legacy and "provider" in llm_raw:
                     default = "system_vault" if llm_raw.get("credential_ref") else "environment"
                 table = raw.get(section, {})
                 value = table.get(key, default) if isinstance(table, dict) else default
@@ -254,10 +270,9 @@ class SetupService:
             # Read environment files only for presence/source; never return their values.
             env = self._environment()
             selected_env_name = env.get("DESKPAL_LLM_API_KEY_ENV", values["api_key_env"])
-            if "credential_mode" not in llm_raw and "provider" in llm_raw:
-                legacy_present = isinstance(selected_env_name, str) and bool(str(env.get(selected_env_name, "") or "").strip())
-                values["credential_mode"] = ("environment" if legacy_present else
-                                             "system_vault" if values["credential_ref"] else "environment")
+            if "credential_mode" not in llm_raw and (legacy or not values["credential_ref"]):
+                if isinstance(selected_env_name, str) and str(env.get(selected_env_name, "") or "").strip():
+                    values["credential_mode"] = "environment"
             sources = {name: "environment" if env_key in os.environ else "dotenv" if env_key in env
                        else "file" if revision != "missing" else "default"
                        for name, (_, _, _, env_key) in FIELDS.items()}
@@ -287,7 +302,7 @@ class SetupService:
                     config_valid = True
                 except Exception:
                     issues.append("invalid_config")
-            if values["provider"] == "openai" and mode != "none" and not present:
+            if values["provider"] != "offline" and mode != "none" and not present:
                 issues.append("credential_missing")
             cleanup_refs = [reference for reference in self._cleanup_references()
                             if reference != values["credential_ref"]]
@@ -382,7 +397,8 @@ class SetupService:
                     old_raw = {}
                     old_readable = False
                 edited = dict(values)
-                if not deferred_workspace and revision == "missing" and edited.get("provider", "openai") != "offline":
+                if not deferred_workspace and revision == "missing" and edited.get("provider", "deepseek") != "offline":
+                    edited.setdefault("provider", "deepseek")
                     edited.setdefault("credential_mode", "system_vault")
                 old_llm = old_raw.get("llm", {})
                 if not isinstance(old_llm, dict):
@@ -393,11 +409,15 @@ class SetupService:
                 if "credential_ref" in edited and edited["credential_ref"] != old_ref:
                     raise MaintenanceError("invalid_config")
                 old_mode = old_llm.get("credential_mode", "system_vault" if old_ref else "environment")
-                same_environment = (old_mode == "environment" and edited.get("api_key_env", old_llm.get("api_key_env", "OPENAI_API_KEY"))
-                                    == old_llm.get("api_key_env", "OPENAI_API_KEY"))
-                if credential_action == "keep" and (old_ref or same_environment and old_llm.get("provider") == "openai"):
-                    previous = urlsplit(str(old_llm.get("base_url", FIELDS["base_url"][2])))
-                    candidate = urlsplit(str(edited.get("base_url", old_llm.get("base_url", FIELDS["base_url"][2]))))
+                legacy = legacy_connection(old_llm)
+                old_key = old_llm.get("api_key_env", "OPENAI_API_KEY" if legacy else DEEPSEEK_KEY_ENV)
+                same_environment = old_mode == "environment" and edited.get("api_key_env", old_key) == old_key
+                if credential_action == "keep" and (old_ref or same_environment and old_llm):
+                    old_url = old_llm.get("base_url", "https://api.openai.com/v1" if legacy else DEEPSEEK_URL)
+                    previous = urlsplit(str(old_url))
+                    candidate_llm = {**old_llm, **edited}
+                    new_default = "https://api.openai.com/v1" if legacy_connection(candidate_llm) else DEEPSEEK_URL
+                    candidate = urlsplit(str(candidate_llm.get("base_url", new_default)))
                     if (previous.scheme, previous.hostname, previous.port) != (candidate.scheme, candidate.hostname, candidate.port):
                         raise MaintenanceError("credential_target_changed")
                 if credential_action == "remove":
@@ -412,6 +432,9 @@ class SetupService:
                     edited["credential_mode"] = "system_vault"
                 text = _patch("" if repair else old_text, edited)
                 config = self._validate_text(text)
+                if (config.llm.provider != "offline" and not config.llm.supported
+                        and (credential_secret is not None or set(edited).intersection(deepseek_connection()))):
+                    raise MaintenanceError("invalid_config")
                 data_dirs = {config.storage.data_dir}
                 if old_readable:
                     old_storage = old_raw.get("storage", {})

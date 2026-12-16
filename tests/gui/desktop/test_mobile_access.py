@@ -20,7 +20,7 @@ from deskpal.planner.models import Plan
 from deskpal.tasks.models import TaskStatus
 from deskpal.tools.models import ToolCall
 from tests.integration.mobile.test_http import unused_port, request, pair, command
-from tests.support.studio import evaluate as studio_evaluate
+from tests.support.studio import evaluate as studio_evaluate, named, visible_text, click as click_control
 
 
 def evaluate(qtbot, surface, script):
@@ -223,15 +223,13 @@ def test_mobile_browser_pair_chat_reload_scroll_and_desktop_settings(qtbot, tmp_
         qtbot.waitUntil(lambda: window.attached, timeout=10000)
         window.show_settings(5)
         qtbot.waitUntil(lambda: "mobile" in window._data, timeout=10000)
-        assert evaluate(qtbot, window, "!!document.querySelector('form[data-form=mobile-config]')")
-        assert evaluate(qtbot, window, "document.querySelector('.ds-setting-content').textContent.includes('手机访问')")
+        field = named(window, "mobilePort")
+        assert "手机访问" in visible_text(window)
         original_port = runtime.config["port"]
-        evaluate(qtbot, window, "const portInput=document.querySelector('[name=port]');portInput.value='8766';portInput.dispatchEvent(new Event('input',{bubbles:true}));render();true")
-        assert evaluate(qtbot, window, "document.querySelector('[name=port]').value") == "8766"
-        assert runtime.config["port"] == original_port
-        evaluate(qtbot, window, "state.mobileDraft=null;render();true")
-        evaluate(qtbot, window, "window.mobilePainted=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.mobilePainted=true));true")
-        qtbot.waitUntil(lambda: evaluate(qtbot, window, "window.mobilePainted"))
+        field.setProperty("text","8766")
+        window.port.publish("prefs", window._preference_data())
+        assert field.property("text")=="8766" and runtime.config["port"]==original_port
+        field.setProperty("text",str(original_port))
         qtbot.wait(100)
         view.grab().save(str(tmp_path / "mobile-390.png"))
         window.grab().save(str(tmp_path / "desktop-mobile-settings.png"))
@@ -255,7 +253,7 @@ def test_mobile_browser_pair_chat_reload_scroll_and_desktop_settings(qtbot, tmp_
 
 
 def test_desktop_mobile_buttons_enable_pair_revoke_and_disable(qtbot, tmp_path):
-    """走实际 WebChannel 和 Channel，不绕过设置页直接调用 bridge。"""
+    """走实际 QML 控件和 Channel，不绕过设置页直接调用 bridge。"""
     bridge = ApplicationBridge(lambda: create_application(config(tmp_path)))
     bridge.configure_mobile(tmp_path / "access.sqlite3", {})
     replies = []
@@ -265,9 +263,9 @@ def test_desktop_mobile_buttons_enable_pair_revoke_and_disable(qtbot, tmp_path):
     preferences = GuiPreferences(QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat))
     window = StudioWindow(bridge, preferences)
 
-    def click(script, operation):
+    def click(label, operation):
         previous = len(replies)
-        assert evaluate(qtbot, window, script + ";true")
+        click_control(qtbot, window, label)
         qtbot.waitUntil(lambda: any(item["operation"] == operation for item in replies[previous:]), timeout=10000)
         receipt = next(item for item in replies[previous:] if item["operation"] == operation)
         assert receipt["ok"], receipt
@@ -280,62 +278,56 @@ def test_desktop_mobile_buttons_enable_pair_revoke_and_disable(qtbot, tmp_path):
         window.show_settings(5)
         qtbot.waitUntil(lambda: "mobile" in window._data, timeout=10000)
         port = unused_port()
-        click(f"document.querySelector('[name=port]').value='{port}';document.querySelector('[data-form=mobile-config]').requestSubmit()", "mobile_enable")
-        runtime = bridge._mobile
+        named(window, "mobilePort").setProperty("text", str(port))
+        click("开启 / 应用配置", "mobile_enable")
+        runtime=bridge._mobile
         assert runtime.accepting and runtime.config["port"] == port
-        # 只监听回环时明确提示仅本机；多网卡默认折叠，不能冒充可用手机入口。
-        assert evaluate(qtbot, window, "document.querySelector('.ds-setting-content').textContent.includes('手机无法通过此地址连接电脑')")
-        evaluate(qtbot, window, "window.savedMobileAccess=state.data.mobile;state.data.mobile={enabled:true,configuration:{bind:'0.0.0.0'},addresses:['http://127.0.0.1:8765','http://10.0.0.2:8765','http://192.168.66.247:8765','http://198.18.0.1:8765']};render();true")
-        assert evaluate(qtbot, window, "document.querySelector('.ds-access-addresses').open") is False
-        assert evaluate(qtbot, window, "document.querySelector('.ds-access-addresses .ds-access-url').checkVisibility()") is False
-        assert evaluate(qtbot, window, "document.querySelector('.ds-setting-content').textContent.includes('3 个候选地址')")
-        evaluate(qtbot, window, "document.querySelector('.ds-access-addresses summary').click();true")
-        assert evaluate(qtbot, window, "document.querySelector('.ds-access-addresses').open")
-        assert evaluate(qtbot, window, "document.querySelector('.ds-access-addresses .ds-setting-row').textContent.includes('手机请勿使用')")
-        # 局域网模式不能把保留的 FRP 地址显示成当前入口，折叠区也不应混入。
-        evaluate(qtbot, window, "state.data.mobile.configuration.public_origin='https://mobile.example.com';state.data.mobile.addresses.push('https://mobile.example.com');render();true")
-        assert evaluate(qtbot, window, "[...document.querySelectorAll('.ds-access-url')].some(el=>el.textContent.includes('mobile.example.com'))") is False
-        assert evaluate(qtbot, window, "document.querySelector('[name=public_origin]').type") == "hidden"
-        assert evaluate(qtbot, window, "document.querySelector('[name=public_origin]').value") == "https://mobile.example.com"
-        # 切回 FRP 时恢复展示上次地址，不丢配置。
-        evaluate(qtbot, window, "document.querySelector('[name=bind]').value='127.0.0.1';document.querySelector('[name=bind]').dispatchEvent(new Event('change',{bubbles:true}));true")
-        assert evaluate(qtbot, window, "document.querySelector('[name=public_origin]').type") == "url"
-        assert evaluate(qtbot, window, "document.querySelector('[name=public_origin]').value") == "https://mobile.example.com"
-        evaluate(qtbot, window, "state.mobileDraft=null;state.data.mobile.configuration.bind='127.0.0.1';render();true")
-        assert evaluate(qtbot, window, "document.querySelector('.ds-access-url').textContent") == "https://mobile.example.com"
-        assert evaluate(qtbot, window, "document.querySelector('.ds-access-addresses').open") is False
-        # 仅有一个网络候选时直接显示，同时保留仅本机地址的正确说明。
-        evaluate(qtbot, window, "state.data.mobile={enabled:true,configuration:{bind:'0.0.0.0'},addresses:['http://127.0.0.1:8765','http://192.168.1.2:8765']};render();true")
-        assert evaluate(qtbot, window, "document.querySelector('.ds-access-url').textContent") == "http://192.168.1.2:8765"
-        evaluate(qtbot, window, "state.data.mobile=window.savedMobileAccess;render();true")
-        # 应用已有配置也必须成功，不只是首次开启。
-        click("document.querySelector('[data-form=mobile-config]').requestSubmit()", "mobile_enable")
+        assert "仅本机访问" in visible_text(window)
+        saved=window._data["mobile"]
+
+        def paint(data):
+            window.port.publish("data",dict(key="mobile",value=data,request=0))
+
+        origin="https://mobile.example.com"
+        urls=["http://127.0.0.1:8765","http://10.0.0.2:8765","http://192.168.66.247:8765","http://198.18.0.1:8765",origin]
+        paint(dict(enabled=True,configuration=dict(bind="0.0.0.0",public_origin=origin),addresses=urls))
+        addresses=named(window,"accessUrls")
+        assert not addresses.isVisible()
+        click_control(qtbot, window, "查看3 个候选地址")
+        assert addresses.isVisible() and "手机请勿使用" in visible_text(window)
+        assert origin not in addresses.property("text")
+        assert not named(window,"mobileOrigin").isVisible()
+        named(window,"mobileScope").setProperty("currentIndex",0)
+        assert named(window,"mobileOrigin").property("text")==origin
+        paint(dict(enabled=True,configuration=dict(bind="127.0.0.1",public_origin=origin),addresses=urls))
+        assert addresses.property("text")==origin
+        paint(dict(enabled=True,configuration=dict(bind="0.0.0.0"),addresses=urls[:2]))
+        assert addresses.property("text")==urls[1]
+        paint(saved)
+        click("开启 / 应用配置", "mobile_enable")
         for _ in range(2):
-            data = click("document.querySelector('[data-action=mobile-pair]').click()", "mobile_pair")
+            data = click("生成配对码", "mobile_pair")
             status, _, headers = request(runtime, "/api/pair", {"code": data["pairing"]["code"], "name": "按钮测试手机"})
             assert status == 200
             cookie = headers["Set-Cookie"].split(";", 1)[0]
             assert request(runtime, "/api/session", cookie=cookie)[0] == 200
             # 重新生成配对码会同时读取最新设备列表。
-            click("document.querySelector('[data-action=mobile-pair]').click()", "mobile_pair")
-            qtbot.waitUntil(lambda: evaluate(qtbot, window, "!!document.querySelector('[data-revoke-device]')"))
-            click("document.querySelector('[data-revoke-device]').click()", "mobile_revoke")
+            click("生成配对码", "mobile_pair")
+            click("撤销访问", "mobile_revoke")
             assert request(runtime, "/api/session", cookie=cookie)[0] == 401
         assert not runtime.store.devices()
-        click("document.querySelector('[data-action=mobile-disable]').click()", "mobile_disable")
+        click("关闭访问", "mobile_disable")
         assert not runtime.accepting and runtime.server is None
         assert runtime.store.configuration()["enabled"] is False
-        # 能力目录默认全部收起；用户收起最后一组后，刷新也不能自动展开第一组。
-        evaluate(qtbot, window, "state.page='plugins';state.pluginTab='catalog';state.openGroups.clear();state.data.plugins={items:[{id:'agent',name:'助手管理'},{id:'schedule',name:'日程管理'}]};state.data.tools={items:[{id:'memory_list',plugin_id:'agent',display_name:'查看记忆'},{id:'calendar_list',plugin_id:'schedule',display_name:'查看日程'}]};render();true")
-        assert evaluate(qtbot, window, "document.querySelectorAll('.ds-tool-list details[open]').length") == 0
-        evaluate(qtbot, window, "document.querySelector('[data-group=agent] summary').click();true")
-        qtbot.waitUntil(lambda: evaluate(qtbot, window, "state.openGroups.has('agent')"))
-        evaluate(qtbot, window, "render();true")
-        assert evaluate(qtbot, window, "document.querySelector('[data-group=agent]').open")
-        evaluate(qtbot, window, "document.querySelector('[data-group=agent] summary').click();true")
-        qtbot.waitUntil(lambda: evaluate(qtbot, window, "!state.openGroups.size"))
-        evaluate(qtbot, window, "render();true")
-        assert evaluate(qtbot, window, "document.querySelectorAll('.ds-tool-list details[open]').length") == 0
+        window.set_page(3)
+        qtbot.waitUntil(lambda:"tools" in window._data)
+        group=named(window, "group-agent")
+        assert group.property("text").startswith("›")
+        group.click()
+        assert group.property("text").startswith("⌄")
+        group.click()
+        window.port.publish("prefs",window._preference_data())
+        assert group.property("text").startswith("›")
     finally:
         window.release_studio()
         window._allow_close = True

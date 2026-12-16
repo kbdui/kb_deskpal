@@ -1,6 +1,5 @@
 """Closed-host profile management using the bounded maintenance worker."""
 
-from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal, Slot
@@ -12,14 +11,7 @@ from .maintenance import MaintenanceBridge
 from .components import SettingsWindow
 
 
-def profile_bridge(path: Path, *, parent: Any = None,
-                   provider_override: str | None = None) -> MaintenanceBridge:
-    # Import and service construction both happen on the worker, never Qt's thread.
-    def factory(config_path: Path, cancelled: Any) -> Any:
-        from deskpal.application.profiles import ProfileService
-        return ProfileService(config_path, cancelled=cancelled,
-                              provider_override=provider_override)
-    return MaintenanceBridge(path, factory=factory, parent=parent)
+from .maintenance_bridge import profile_bridge
 
 
 class ProfileWindow(SettingsWindow):

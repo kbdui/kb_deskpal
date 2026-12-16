@@ -5,13 +5,35 @@ import hashlib
 import os
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import dotenv_values
+
+
+DEEPSEEK_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_KEY_ENV = "DEEPSEEK_API_KEY"
+
+
+def deepseek_connection() -> dict[str, str]:
+    """The production connection, shared by initial setup and desktop settings."""
+    return {"provider": "deepseek", "base_url": DEEPSEEK_URL, "model": DEEPSEEK_MODEL,
+            "api_key_env": DEEPSEEK_KEY_ENV, "execution_location": "cloud", "protocol": "responses"}
+
+
+def legacy_connection(raw: Mapping[str, Any]) -> bool:
+    # Old files could omit the address, which used to mean api.openai.com.
+    # Never reinterpret a credential saved for that implicit destination.
+    return raw.get("provider") == "openai" or (
+        "provider" not in raw and bool({"credential_ref", "api_key_env", "model", "base_url"} & raw.keys()))
+
+
+def deepseek_endpoint(url: str) -> bool:
+    return url.rstrip("/").lower() in {DEEPSEEK_URL, DEEPSEEK_URL + ":443",
+                                       DEEPSEEK_URL + "/v1", DEEPSEEK_URL + ":443/v1"}
 
 
 class ConfigError(ValueError):
@@ -20,10 +42,10 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class LLMConfig:
-    provider: str = "openai"
-    model: str = ""
-    base_url: str = "https://api.openai.com/v1"
-    api_key_env: str = "OPENAI_API_KEY"
+    provider: str = "deepseek"
+    model: str = DEEPSEEK_MODEL
+    base_url: str = DEEPSEEK_URL
+    api_key_env: str = DEEPSEEK_KEY_ENV
     timeout_seconds: float = 30.0
     api_key: str = field(default="", repr=False)
     expression_output_format: str = "prompt"
@@ -47,12 +69,16 @@ class LLMConfig:
 
     @property
     def is_cloud(self) -> bool:
-        return self.provider == "openai" and self.execution_location == "cloud"
+        return self.provider in {"deepseek", "openai"} and self.execution_location == "cloud"
+
+    @property
+    def supported(self) -> bool:
+        return (self.is_cloud and self.protocol == "responses" and self.model == DEEPSEEK_MODEL
+                and deepseek_endpoint(self.base_url))
 
     @property
     def ready(self) -> bool:
-        return self.provider == "offline" or self.provider == "openai" and bool(self.model.strip() and (
-            self.credential_mode == "none" or self.api_key.strip()))
+        return self.provider == "offline" or (self.supported and bool(self.api_key.strip()))
 
     @property
     def credential_source(self) -> str:
@@ -273,19 +299,22 @@ def load_config(path: str | Path | None = None, *, environ: Mapping[str, str] | 
         quiet_start=quiet_start, quiet_end=quiet_end, timezone=timezone,
     )
 
-    provider = string("llm", "provider", "openai", "DESKPAL_LLM_PROVIDER")
+    legacy = legacy_connection(sections["llm"]) or (
+        env.get("DESKPAL_LLM_PROVIDER") == "openai" and not sections["llm"])
+    default_url = "https://api.openai.com/v1" if legacy else DEEPSEEK_URL
+    provider = string("llm", "provider", "deepseek", "DESKPAL_LLM_PROVIDER")
     if provider_override is not None:
-        if not isinstance(provider_override, str) or provider_override not in {"offline", "openai"}:
-            raise ConfigError("Provider override must be offline or openai")
+        if not isinstance(provider_override, str) or provider_override not in {"offline", "deepseek", "openai"}:
+            raise ConfigError("Provider override must be offline or deepseek")
         provider = provider_override
-    model = string("llm", "model", "", "DESKPAL_LLM_MODEL")
-    base_url = string("llm", "base_url", "https://api.openai.com/v1", "DESKPAL_LLM_BASE_URL").rstrip("/")
-    api_key_env = string("llm", "api_key_env", "OPENAI_API_KEY", "DESKPAL_LLM_API_KEY_ENV")
+    model = string("llm", "model", "" if legacy else DEEPSEEK_MODEL, "DESKPAL_LLM_MODEL")
+    base_url = string("llm", "base_url", default_url, "DESKPAL_LLM_BASE_URL").rstrip("/")
+    api_key_env = string("llm", "api_key_env", "OPENAI_API_KEY" if legacy else DEEPSEEK_KEY_ENV, "DESKPAL_LLM_API_KEY_ENV")
     expression_output_format = string("llm", "expression_output_format", "prompt", "DESKPAL_LLM_EXPRESSION_OUTPUT_FORMAT")
     if expression_output_format not in ("prompt", "json_object"):
         raise ConfigError("llm.expression_output_format must be prompt or json_object")
-    if provider not in {"offline", "openai"}:
-        raise ConfigError("llm.provider must be offline or openai")
+    if provider not in {"offline", "deepseek", "openai"}:
+        raise ConfigError("llm.provider must be offline or deepseek")
     if not api_key_env:
         raise ConfigError("llm.api_key_env must not be empty")
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env) is None:
@@ -297,26 +326,35 @@ def load_config(path: str | Path | None = None, *, environ: Mapping[str, str] | 
     # the vault. Source selection never silently falls through to another source.
     legacy_mode = "system_vault"
     if (provider != "offline" and "credential_mode" not in sections["llm"]
-            and "DESKPAL_LLM_CREDENTIAL_MODE" not in env
-            and ("provider" in sections["llm"] or "DESKPAL_LLM_PROVIDER" in env)):
-        legacy_mode = ("environment" if env.get(api_key_env, "").strip() else
-                       "system_vault" if credential_ref else "environment")
+            and "DESKPAL_LLM_CREDENTIAL_MODE" not in env):
+        if legacy and ("provider" in sections["llm"] or "DESKPAL_LLM_PROVIDER" in env):
+            legacy_mode = "environment" if not credential_ref or env.get(api_key_env, "").strip() else "system_vault"
+        elif not credential_ref and env.get(api_key_env, "").strip():
+            legacy_mode = "environment"
     credential_mode = string("llm", "credential_mode", legacy_mode, "DESKPAL_LLM_CREDENTIAL_MODE")
     request_use = value("llm", "request_use_default", True, "DESKPAL_LLM_REQUEST_USE_DEFAULT")
     if "DESKPAL_LLM_REQUEST_USE_DEFAULT" in env and isinstance(request_use, str):
         if request_use.lower() not in {"true", "false"}:
             raise ConfigError("llm.request_use_default must be a boolean")
         request_use = request_use.lower() == "true"
-    api_key = env.get(api_key_env, "") if provider == "openai" and credential_mode == "environment" else ""
+    configured_url = str(sections["llm"].get("base_url", default_url))
+    connection = LLMConfig(provider, model, base_url, api_key_env,
+                           positive_number("llm", "timeout_seconds", 30.0, "DESKPAL_LLM_TIMEOUT_SECONDS"),
+                           expression_output_format=expression_output_format, credential_ref=credential_ref,
+                           execution_location=location, protocol=protocol, credential_mode=credential_mode,
+                           request_use_default=request_use)
+    if connection.supported:
+        if not deepseek_endpoint(configured_url) and (sections["llm"] or credential_ref):
+            raise ConfigError("Credential target changed; configure a new credential for this endpoint")
+        # Legacy protocol labels and /v1 aliases resolve to the same production endpoint.
+        connection = replace(connection, provider="deepseek")
+        base_url = DEEPSEEK_URL
+    api_key = env.get(api_key_env, "") if connection.supported and credential_mode == "environment" else ""
     if credential_ref:
         from deskpal.credentials import WindowsCredentialStore
         if not WindowsCredentialStore.valid_ref(credential_ref):
             raise ConfigError("llm.credential_ref must name a Deskpal credential")
-        if provider == "openai" and credential_mode == "system_vault" and environ is None:
-            configured = urlsplit(str(sections["llm"].get("base_url", "https://api.openai.com/v1")))
-            effective = urlsplit(base_url)
-            if (configured.scheme, configured.hostname, configured.port) != (effective.scheme, effective.hostname, effective.port):
-                raise ConfigError("Credential target changed; configure a new credential for this endpoint")
+        if connection.supported and credential_mode == "system_vault" and environ is None:
             from deskpal.credentials import CredentialStoreError
             try:
                 api_key = WindowsCredentialStore().read(credential_ref) or ""
@@ -324,7 +362,7 @@ def load_config(path: str | Path | None = None, *, environ: Mapping[str, str] | 
                 # Configuration remains browsable/editable while this source is
                 # unavailable; request admission checks ready before execution.
                 api_key = ""
-    if provider == "openai":
+    if provider != "offline":
         from deskpal.llm.url_policy import validate_connection_url
         from deskpal.llm.errors import LLMError
         try:
@@ -356,9 +394,7 @@ def load_config(path: str | Path | None = None, *, environ: Mapping[str, str] | 
     if evaluation_timeout > 120 or evaluation_tokens > 16384:
         raise ConfigError("Memory evaluation must use <=120 seconds and <=16384 output tokens")
     return AppConfig(
-        llm=LLMConfig(provider, model, base_url, api_key_env,
-                      positive_number("llm", "timeout_seconds", 30.0, "DESKPAL_LLM_TIMEOUT_SECONDS"), api_key,
-                      expression_output_format, credential_ref, location, protocol, credential_mode, request_use),
+        llm=replace(connection, api_key=api_key, base_url=base_url),
         sandbox=SandboxConfig(directory("sandbox", "workspace_dir", "workspace", "DESKPAL_WORKSPACE_DIR"),
                               positive_number("sandbox", "max_file_bytes", 1_048_576, "DESKPAL_MAX_FILE_BYTES", True)),
         storage=StorageConfig(directory("storage", "data_dir", "data", "DESKPAL_DATA_DIR")),

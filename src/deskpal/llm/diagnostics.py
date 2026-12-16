@@ -5,7 +5,7 @@ from typing import Any
 
 from .errors import LLMError
 
-NUMBERS = frozenset({'elapsed_ms', 'request_bytes', 'response_bytes', 'input_tokens',
+NUMBERS = frozenset({'elapsed_ms', 'timeout_ms', 'request_bytes', 'response_bytes', 'input_tokens',
     'cached_tokens', 'output_tokens', 'reasoning_tokens', 'http_status', 'retry_delay_ms',
     'processing_missing_count', 'processing_extra_count', 'processing_actual_bytes', 'processing_limit_bytes',
     'learning_attempt', 'learning_attempt_limit', 'learning_catalog_count', 'learning_understanding_count',
@@ -23,6 +23,7 @@ FIELD_NAMES = frozenset(('memories reviews habits emotion summary followups hist
     'progress decisions open_questions dialogue_context status original_source_key source_refs type action confidence '
     'speaker_id speaker_name speaker_kind channel reply organize_memory memory_requests management request targets context tool_calls call_id name arguments response unknown').split())
 ENUMS = {
+    'network_reason': {'dns', 'refused', 'disconnected', 'unreachable', 'tls_certificate', 'tls', 'unknown'},
     'processing_stage': {'model', 'parse', 'normalize', 'validate', 'commit'},
     'processing_rule': {'field_set', 'wrong_type', 'empty_text', 'invalid_text', 'byte_limit', 'unknown',
         'followup_window', 'followup_evidence', 'habit_buffer', 'habit_adoption', 'habit_authority', 'archive_schedule',
@@ -72,5 +73,6 @@ def sanitize(values: dict[str, Any]) -> dict[str, Any]:
 
 def failure(error: BaseException) -> dict[str, Any]:
     if isinstance(error, LLMError):
-        return sanitize(dict(error_code=error.code, http_status=error.http_status))
+        return sanitize(dict(error_code=error.code, http_status=error.http_status,
+                             network_reason=error.network_reason, timeout_ms=error.timeout_ms))
     return {'error_code': 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'source_invalidated'}

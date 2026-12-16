@@ -189,7 +189,7 @@ class PersistentTaskManager:
                 reduced["output_omitted"] = True
                 saved = canonical(reduced)
                 if len(saved.encode()) > self.store.result_max_bytes:
-                    saved = canonical({key: reduced[key] for key in ("response","final_action","output_omitted") if key in reduced})
+                    saved = canonical({key: reduced[key] for key in ("response","final_action","output_omitted","failure_code","failure_detail","retryable_model_failure") if key in reduced})
                 if len(saved.encode()) > self.store.result_max_bytes:
                     saved = canonical({"output_omitted": True})
             scrubbed = conn.execute("SELECT scrubbed FROM task WHERE id=?", (task_id,)).fetchone()[0]

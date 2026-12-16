@@ -1,9 +1,7 @@
 """Production workbench and pet chat built from the approved Studio design."""
 
 import base64
-from collections.abc import Callable
 from importlib import resources
-import json
 import os
 from pathlib import Path
 import sys
@@ -16,12 +14,12 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 from deskpal.response.templates import legacy_chat_reply
 
 from .channel import Channel
-from .chat import ChatCoordinator
+from .conversation import ChatCoordinator
 from .pet_window import clamp_position
 from .preferences import GuiPreferences
 from .startup import StartupRegistration
 from .studio_surface import StudioSurface
-from .tool_results import operation_records, studio_operation_records
+from .records import operation_records, studio_operation_records
 
 PAGES = ("chat", "plans", "memory", "plugins", "settings", "activity")
 SETTINGS = ("role", "appearance", "notifications", "data", "model", "mobile", "proactive")
@@ -85,8 +83,6 @@ class StudioChatSurface(StudioSurface):
         self.generation = 0
         self.selected_task = ""
         self.attached = False
-        self._signature = ""
-        self._input_origin: str | None = None
         self.port.action.connect(self._action)
         self.port.attached.connect(self._attach)
         coordinator.conversations_changed.connect(self._directory)
@@ -94,6 +90,7 @@ class StudioChatSurface(StudioSurface):
         coordinator.task_changed.connect(self._task_changed)
         coordinator.ready_changed.connect(self._push_chat)
         coordinator.draft_changed.connect(self._draft)
+        coordinator.flush_requested.connect(self.port.flush)
         coordinator.message_accepted.connect(self._message_accepted)
         coordinator.notice.connect(self._toast)
         coordinator.appearance.image_changed.connect(self._image)
@@ -103,7 +100,6 @@ class StudioChatSurface(StudioSurface):
 
     def _attach(self) -> None:
         self.attached = True
-        self._signature = ""
         self.port.publish("init", {"mode": self.mode, "prefs": self._preference_data(),
                                    "lifecycle": self.chat_coordinator.bridge.state})
         for slot, pixmap in self.chat_coordinator.appearance.images.items():
@@ -136,6 +132,7 @@ class StudioChatSurface(StudioSurface):
         self._watch()
 
     def hideEvent(self, event: Any) -> None:
+        self.port.flush.emit()
         super().hideEvent(event)
         self._watch()
 
@@ -147,6 +144,7 @@ class StudioChatSurface(StudioSurface):
 
     def _select(self, identity: str) -> None:
         if identity != self.identity:
+            self.port.flush.emit()
             self.identity = identity
             self._reset_history()
             self._close_records()
@@ -191,7 +189,7 @@ class StudioChatSurface(StudioSurface):
                 if task == self.selected_task:
                     reviews[task]["records"] = studio_operation_records(review)
                 events[task] = scheduled_from_review(review)
-        submissions = [{key: item.get(key) for key in ("request", "state", "retryable")} | {"command_id": command}
+        submissions = [{key: item.get(key) for key in ("request", "state", "retryable", "returned")} | {"command_id": command}
                        for command, item in c.submissions.items() if item["conversation_id"] == identity]
         display_items = []
         for item in items:
@@ -211,7 +209,6 @@ class StudioChatSurface(StudioSurface):
                          for key, item in c.conversations.items()],
             "moreSessions": c.directory_more, "archived": c.archived, "submissions": submissions,
             "sessionArchived": bool(selected.get("archived_at") or selected.get("archived")),
-            "draft": c.draft(identity).text if identity else "",
             "awaitingInput": selected.get('awaiting_input', []),
             "reviews": reviews, "events": events, "available": c.available and bool(identity),
             "modelReady": c.model_ready, "canSend": bool(c.available and c.model_ready and identity and
@@ -221,10 +218,7 @@ class StudioChatSurface(StudioSurface):
             "more": bool(self.history_cursor) if self.history else c.more.get(identity, False),
             "history": bool(self.history), "prepend": prepend, "locate": locate,
         }
-        signature = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        if signature != self._signature or locate:
-            self._signature = signature
-            self.port.publish("chat", payload)
+        self.port.chat(payload, c.draft(identity) if identity else None)
 
     def _timeline(self, identity: str) -> None:
         if identity == self.identity:
@@ -244,8 +238,8 @@ class StudioChatSurface(StudioSurface):
             self._push_chat()
 
     def _draft(self, identity: str, text: str, revision: int) -> None:
-        if self.attached and identity == self.identity and text != self._input_origin:
-            self.port.publish("draft", {"id": identity, "text": text})
+        if self.attached and identity == self.identity:
+            self.port.publish("draft", {"id": identity, "text": text, "revision": revision})
 
     def _message_accepted(self, identity: str, task: str, revision: int) -> None:
         if self.attached:
@@ -256,7 +250,6 @@ class StudioChatSurface(StudioSurface):
         self._watch()
         self._reset_history()
         self._close_records()
-        self._signature = ""
         if self.attached:
             self.port.publish("clear", {})
         self._push_chat()
@@ -340,20 +333,24 @@ class StudioChatSurface(StudioSurface):
         elif action in {"submit", "draft"} and args.get("id") == self.identity and self.identity:
             value = args.get("text")
             if isinstance(value, str):
-                self._input_origin = value
-                try:
-                    accepted = c.edit_draft(self.identity, value)
-                finally:
-                    self._input_origin = None
+                draft = c.draft(self.identity)
+                if args.get("base", draft.revision) != draft.revision and draft.text != value:
+                    self._toast("另一窗口已更新草稿，请核对内容后继续。")
+                    self._draft(self.identity, draft.text, draft.revision)
+                    return
+                accepted = c.edit_draft(self.identity, value)
                 if accepted and action == "submit":
                     c.submit(self.identity, target_task=str(args.get('target') or ''),
                              target_revision=args.get('revision'))
                     self._reset_history()
                     self._push_chat()
-        elif action == "retry":
+        elif action in {"retry", "recover"}:
             command = args.get("id")
             if command in c.submissions and c.submissions[command]["conversation_id"] == self.identity:
-                c.retry_submission(command)
+                if action == "recover":
+                    c.recover_submission(command)
+                else:
+                    c.retry_submission(command)
         elif action == "older" and not self.history_reading:
             before = self.history_cursor if self.history else c.cursors.get(self.identity)
             if type(before) is int:
@@ -366,6 +363,11 @@ class StudioChatSurface(StudioSurface):
             self._load_message_part(args)
         elif action in {"attachment-open", "attachment-reveal"}:
             self._workspace_attachment(action, args)
+        elif action == "formatted-message":
+            row = next((r for r in self._items() if r.get("id") == args.get("id")), None)
+            if (row and row.get("kind") == "assistant_message" and row.get("visible") is not False
+                    and not any(row.get(key) for key in ("redacted_at", "redacted", "scrubbed"))):
+                self._preview(str(row.get("body", "")), bool(args.get("dark")))
         elif action == "copy-chat-code":
             text = args.get("text")
             if isinstance(text, str) and len(text) <= 65536:
@@ -390,6 +392,39 @@ class StudioChatSurface(StudioSurface):
 
     def _workbench_action(self, action: str, args: dict) -> None:
         pass
+
+    def _preview(self, body: str, dark: bool) -> None:
+        """WebEngine 只用于按需打开的复杂排版，不在工作台进程初始化。"""
+        import json
+        payload = json.dumps({"body": body, "dark": dark}, ensure_ascii=False).encode()
+        if len(payload) >= 1_048_576:
+            self._toast("消息过长，请分段查看。")
+            return
+        process = QProcess(self)
+        process.setStandardOutputFile(QProcess.nullDevice())
+        process.setStandardErrorFile(QProcess.nullDevice())
+
+        def deliver() -> None:
+            process.write(payload)
+            process.closeWriteChannel()
+
+        def finished(code: int, *_: object) -> None:
+            if code and self.attached and not process.property("closing"):
+                self._toast("当前环境无法打开完整排版，仍可在聊天中阅读原文。")
+            process.deleteLater()
+
+        def stop() -> None:
+            if process.state() != QProcess.ProcessState.NotRunning:
+                process.setProperty("closing", True)
+                process.kill()
+
+        process.started.connect(deliver)
+        process.finished.connect(finished)
+        process.errorOccurred.connect(lambda err: finished(1) if err == QProcess.ProcessError.FailedToStart else None)
+        clear = self.chat_coordinator.reviews_cleared
+        clear.connect(stop)
+        process.destroyed.connect(lambda: clear.disconnect(stop) if self.attached else None)
+        process.start(sys.executable, ["-m", "deskpal.gui.rich_preview"])
 
     def _conversation_action(self, action: str, args: dict) -> None:
         c = self.chat_coordinator
@@ -614,6 +649,8 @@ class StudioWindow(StudioChatSurface):
         self._data.clear()
         self._load_versions.clear()
         self.operations.invalidate()
+        if self._settings_feedback.get("setting") == "model":
+            self.settings_feedback("model", "")
         self._workspace_saving = False
         self._role_dirty = False
         self._asset_generation += 1
@@ -664,7 +701,8 @@ class StudioWindow(StudioChatSurface):
             self.operations.send(operation, {key: identity}, done)
 
     def has_unsaved_content(self) -> bool:
-        return (self._role_dirty or bool(self._asset_pending) or
+        self.chat_coordinator.flush_requested.emit()
+        return (self._role_dirty or bool(self.chat_coordinator.submissions) or bool(self._asset_pending) or
                 any(draft.text.strip() for draft in self.chat_coordinator.drafts.values()))
 
     def confirm_exit(self) -> bool:
@@ -706,6 +744,16 @@ class StudioWindow(StudioChatSurface):
                 self.operations.send(operation, parameters, lambda data: self._data_result("mobile", data, mobileOperation=operation))
         elif action == "pet":
             self.pet_requested.emit()
+        elif action == "inline-connection-test":
+            if not self._data.get("model_connection", {}).get("configured") or self._settings_feedback.get("busy"):
+                return
+            def tested(result: dict) -> None:
+                ok = result.get("verified") is True
+                self.settings_feedback("model", "DeepSeek 连接正常。" if ok else
+                                       "连接测试失败，请检查网络、API 密钥和账户余额。", error=not ok)
+
+            if self.operations.send("model_connection_test", {"confirm": True}, tested):
+                self.settings_feedback("model", "正在测试 DeepSeek 连接…", busy=True)
         elif action == "inline-connection-save":
             self._save_model_connection(args)
         elif action in {"role-create", "role-switch", "role-rename", "role-delete", "backup", "restore"}:
@@ -753,50 +801,25 @@ class StudioWindow(StudioChatSurface):
         self.settings_requested.emit(operation, params, secret)
 
     def _save_model_connection(self, args: dict[str, Any]) -> None:
-        from urllib.parse import urlsplit
+        from deskpal.config import deepseek_connection
         from deskpal.credentials import CredentialStoreError, WindowsCredentialStore
-        from deskpal.llm.errors import LLMError
-        from deskpal.llm.url_policy import validate_connection_url
 
         current = self._data.get("model_connection", {})
         revision = current.get("revision")
-        address, secret, model = args.get("base_url"), args.get("secret", ""), args.get("model", "")
-        if not isinstance(revision, str) or not all(isinstance(value, str) for value in (address, secret, model)):
+        secret = args.get("secret")
+        if not isinstance(revision, str) or not isinstance(secret, str):
+            return
+        if current.get("credential_locked"):
+            self.settings_feedback("model", "请先移除环境变量中的连接覆盖设置。", error=True)
             return
         try:
-            address = validate_connection_url(address.strip(), current["execution_location"])
-        except LLMError:
-            self.settings_feedback("model", "请输入有效的连接地址。", error=True)
+            WindowsCredentialStore.validate_secret(secret)
+        except CredentialStoreError:
+            self.settings_feedback("model", "请输入有效的 DeepSeek API 密钥。", error=True)
             return
-        model = model.strip()
-        if not current.get("model") and (not model or len(model) > 200 or current.get("model_locked")):
-            self.settings_feedback("model", "请填写可用的模型名称。", error=True)
-            return
-        if address != current["base_url"] and current.get("address_locked"):
-            self.settings_feedback("model", "连接地址由环境配置管理。", error=True)
-            return
-        old, new = urlsplit(current["base_url"]), urlsplit(address)
-        same_target = (old.scheme, old.hostname, old.port) == (new.scheme, new.hostname, new.port)
-        if current.get("requires_key") and not secret and (not current.get("credential_present") or not same_target):
-            self.settings_feedback("model", "请填写此连接地址对应的 API 密钥。", error=True)
-            return
-        values = {"base_url": address}
-        if current.get("enable_service"):
-            values["provider"] = "openai"
-        if not current.get("model"):
-            values["model"] = model
-        if secret:
-            try:
-                WindowsCredentialStore.validate_secret(secret)
-            except CredentialStoreError:
-                self.settings_feedback("model", "API 密钥格式无效。", error=True)
-                return
-            if current.get("credential_locked"):
-                self.settings_feedback("model", "API 密钥由环境配置管理。", error=True)
-                return
-            values["credential_mode"] = "system_vault"
+        values = dict(deepseek_connection(), credential_mode="system_vault")
         self._apply_settings("model", "setup_save", {"values": values, "expected_revision": revision,
-            "credential_action": "replace" if secret else "keep"}, "正在保存并应用模型连接…", secret)
+            "credential_action": "replace"}, "正在保存并应用模型连接…", secret)
 
     def _profile_settings_action(self, action: str, args: dict) -> None:
         profiles = self._data.get("role_profiles", {})
@@ -1300,6 +1323,7 @@ class StudioPetChat(StudioChatSurface):
         self.raise_()
         self.activateWindow()
         self.view.setFocus()
+        self.port.focusInput.emit()
 
     def reanchor(self) -> None:
         if self.anchor is None:

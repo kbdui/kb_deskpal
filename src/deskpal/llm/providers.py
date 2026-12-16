@@ -5,7 +5,10 @@ readable response, optionally a context manager. Such transports are trusted to
 preserve the default transport's prohibition on credential-bearing redirects.
 """
 
+import errno
+import http.client
 import json
+import ssl
 import math
 import re
 import socket
@@ -16,12 +19,34 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any
 
-from deskpal.config import LLMConfig
+from deskpal.config import DEEPSEEK_MODEL, LLMConfig, deepseek_endpoint
 from deskpal.tools.models import ToolCall, ToolResult, ToolSpec
 
 from .errors import LLMError, RetryableLLMError
 from .models import ChatMessage, LLMResponse, LLMUsage
 from .url_policy import validate_base_url, validate_connection_url
+
+
+def _connection_failure(error: BaseException, timeout: float) -> LLMError:
+    """只保留网络故障类别，异常原文可能包含地址或代理凭据。"""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, TimeoutError) or getattr(reason, 'errno', None) in {errno.ETIMEDOUT, 10060}:
+        return RetryableLLMError("LLM request timed out", code="timeout", timeout_ms=int(timeout * 1000))
+    if isinstance(reason, ssl.SSLError):
+        category = "tls_certificate" if isinstance(reason, ssl.SSLCertVerificationError) else "tls"
+        return LLMError("LLM secure connection failed", code="network", network_reason=category)
+    number = getattr(reason, "errno", None)
+    if isinstance(reason, socket.gaierror):
+        category = "dns"
+    elif isinstance(reason, ConnectionRefusedError) or number in {errno.ECONNREFUSED, 10061}:
+        category = "refused"
+    elif isinstance(reason, (ConnectionError, http.client.IncompleteRead)) or number in {10053, 10054}:
+        category = "disconnected"
+    elif number in {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, 10050, 10051, 10065}:
+        category = "unreachable"
+    else:
+        category = "unknown"
+    return RetryableLLMError("LLM network request failed", code="network", network_reason=category)
 
 
 def _json_value(value: Any) -> None:
@@ -65,7 +90,7 @@ def _json_load(value: str | bytes) -> Any:
         _json_value(result)
         return result
     except (TypeError, ValueError, UnicodeError, RecursionError, LLMError):
-        raise LLMError("LLM response contains invalid JSON") from None
+        raise LLMError("LLM response contains invalid JSON", code="invalid_response") from None
 
 
 def _nonempty(value: Any) -> bool:
@@ -265,10 +290,10 @@ class UnavailableLLMProvider:
     available = False
 
     def generate(self, prompt: str) -> str:
-        raise LLMError("模型连接尚未配置，请在设置 → 模型与连接中完成配置。")
+        raise LLMError("模型连接尚未配置，请在设置 → 模型连接中填写 DeepSeek API 密钥。")
 
     def chat(self, messages: Sequence[ChatMessage], *, tools: Sequence[ToolSpec] = ()) -> LLMResponse:
-        raise LLMError("模型连接尚未配置，请在设置 → 模型与连接中完成配置。")
+        raise LLMError("模型连接尚未配置，请在设置 → 模型连接中填写 DeepSeek API 密钥。")
 
 
 class OpenAILLMProvider:
@@ -309,7 +334,7 @@ class OpenAILLMProvider:
         self.max_output_tokens = max_output_tokens
         self._expression_output_format = values.expression_output_format
         if not _nonempty(self.model) or (values.credential_mode != "none" and not _nonempty(self._api_key)):
-            raise LLMError("OpenAI provider requires a model and an API key")
+            raise LLMError("Responses requires a model and an API key")
         if any(char in self._api_key for char in "\r\n"):
             raise LLMError("Invalid API credential format")
         if isinstance(self.timeout_seconds, bool) or not isinstance(self.timeout_seconds, (int, float)):
@@ -322,13 +347,13 @@ class OpenAILLMProvider:
         if transport is not None and not callable(transport):
             raise LLMError("transport must be callable")
         self._transport = transport or (_local_transport if values.execution_location == "local" else _default_transport)
-        self._url = validate_connection_url(selected_url, values.execution_location) + "/responses"
+        endpoint = validate_connection_url(selected_url, values.execution_location)
+        self._provider = "deepseek" if self.is_cloud and deepseek_endpoint(endpoint) else "openai"
+        self._url = endpoint + "/responses"
 
     @property
     def supports_web_search(self) -> bool:
-        endpoint = urlsplit(self._url)
-        return (self.is_cloud and self.model == "deepseek-flash" and endpoint.scheme == "https"
-                and endpoint.hostname == "api.deepseek.com" and endpoint.port in (None, 443))
+        return self._provider == "deepseek" and self.model == DEEPSEEK_MODEL
 
     @staticmethod
     def _web_result(output: list[Any], request_id: str) -> ToolResult | None:
@@ -473,7 +498,7 @@ class OpenAILLMProvider:
                         http_status=status if type(status) is int else None)
                 body = stream.read(4 * 1024 * 1024 + 1)
                 if not isinstance(body, (bytes, str)) or len(body) > 4 * 1024 * 1024:
-                    raise LLMError("LLM response is invalid or exceeds the size limit")
+                    raise LLMError("LLM response is invalid or exceeds the size limit", code="invalid_response")
             return _json_load(body)
         except LLMError as error:
             # Even an injected transport's LLMError message is untrusted.
@@ -486,12 +511,9 @@ class OpenAILLMProvider:
             if exc.code in {408, 429} or 500 <= exc.code < 600:
                 raise RetryableLLMError("LLM temporary HTTP failure", code='rate_limit' if exc.code == 429 else 'http_transient', http_status=exc.code) from None
             raise LLMError("LLM HTTP request failed", code='http_error', http_status=exc.code) from None
-        except (TimeoutError, socket.timeout):
-            raise RetryableLLMError("LLM request timed out", code='timeout') from None
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
-                raise RetryableLLMError("LLM request timed out", code='timeout') from None
-            raise RetryableLLMError("LLM network request failed", code='network') from None
+        except (OSError, http.client.IncompleteRead) as exc:
+            # URLError 也属于 OSError，HTTP 错误已在上面单独处理。
+            raise _connection_failure(exc, self.timeout_seconds) from None
         except Exception:
             # A trusted injected transport may use its own exception types.
             raise LLMError("LLM request failed") from None
@@ -499,7 +521,7 @@ class OpenAILLMProvider:
     @staticmethod
     def _completed_output(raw: Any) -> list[Any]:
         if not isinstance(raw, dict) or not isinstance(raw.get("output"), list):
-            raise LLMError("Malformed LLM response")
+            raise LLMError("Malformed LLM response", code="invalid_response")
         if (raw.get("error") is not None or raw.get("incomplete_details") is not None
                 or raw.get("status", "completed") != "completed"):
             details = raw.get('incomplete_details')
@@ -563,8 +585,20 @@ class OpenAILLMProvider:
         request_id = raw.get('id', '')
         if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', request_id):
             request_id = ''
-        return LLMResponse(content, tuple(calls), "openai", self.model, counted, request_id,
+        return LLMResponse(content, tuple(calls), self._provider, self.model, counted, request_id,
                            self._web_result(output, request_id) if web_search else None)
 
 
-__all__ = ["OfflineLLMProvider", "OpenAILLMProvider"]
+def verify_connection(config: LLMConfig) -> bool:
+    """Send one fixed probe without any conversation, profile, tools or memory."""
+    if not config.supported or not config.ready:
+        return False
+    try:
+        provider = OpenAILLMProvider(config, timeout_seconds=min(config.timeout_seconds, 12),
+                                     max_output_tokens=32)
+        return bool(provider.generate("Reply with the word OK.").strip())
+    except LLMError:
+        return False
+
+
+__all__ = ["OfflineLLMProvider", "OpenAILLMProvider", "verify_connection"]

@@ -11,7 +11,9 @@ from typing import Any
 
 from deskpal._json import snapshot_json as _json_copy
 from deskpal.execution_log import ExecutionLog, NullExecutionLog
-from deskpal.llm.errors import LLMError
+from deskpal.llm.diagnostics import failure as model_failure
+from deskpal.llm.errors import LLMError, RetryableLLMError
+from deskpal.response.failures import failure_reason
 from deskpal.llm.ports import LLMProvider
 from deskpal.memory.models import MemoryKind, MemoryRecord
 from deskpal.memory.ports import MemoryManager
@@ -891,7 +893,8 @@ class AgentCore:
             if self._journal is None:
                 raise
             if any(item.status in {"Started", "Uncertain"} for item in self._journal.attempts(task_id)):
-                return self._fail(task_id, "Execution dependencies changed; outcome requires review", results)
+                return self._fail(task_id, "Execution dependencies changed; outcome requires review", results,
+                                  failure_code="dependencies_changed")
             response = "执行依赖或用途已变化，需要人工复核。"
             self.tasks.update_status(task_id, TaskStatus.NEEDS_REVIEW,
                 result={"response": response, "tool_results": [_result_data(item) for item in results]},
@@ -899,25 +902,28 @@ class AgentCore:
             return AgentResult(task_id, TaskStatus.NEEDS_REVIEW,
                 response, tuple(results))
         except Exception as exc:
-            failure_code = 'planning_output_invalid' if isinstance(exc, PlanningOutputError) else ''
+            detail: dict[str, Any] = {"stage": phase}
             if isinstance(exc, ToolNotFound):
-                error = "Unknown tool in plan"
+                failure_code, error = "tool_unknown", "Unknown tool in plan"
             elif isinstance(exc, PermissionDenied):
-                error = "Tool authorization was denied during execution"
+                failure_code, error = "tool_denied", "Tool authorization was denied during execution"
             elif isinstance(exc, PathViolation):
-                error = "File path violates the workspace policy"
+                failure_code, error = "workspace_policy", "File path violates the workspace policy"
             elif isinstance(exc, LLMError):
+                detail.update(model_failure(exc))
+                failure_code = detail.pop("error_code", "provider_error")
                 error = str(exc)
             elif isinstance(exc, PlanningOutputError):
-                error = str(exc)
+                failure_code, error = "planning_output_invalid", str(exc)
             elif isinstance(exc, ValueError):
-                error = f"Invalid data during {phase}"
+                failure_code, error = "invalid_data", f"Invalid data during {phase}"
             else:
-                error = f"Request failed during {phase} ({type(exc).__name__})"
-            from deskpal.llm.errors import RetryableLLMError
-            return self._fail(task_id, error, results, retryable=isinstance(exc, RetryableLLMError), failure_code=failure_code)
+                failure_code, error = "internal", f"Request failed during {phase} ({type(exc).__name__})"
+            return self._fail(task_id, error, results, retryable=isinstance(exc, RetryableLLMError),
+                              failure_code=failure_code, failure_detail=detail)
 
-    def _fail(self, task_id: str, error: str, results: list[ToolResult], *, retryable: bool = False, failure_code: str = '') -> AgentResult:
+    def _fail(self, task_id: str, error: str, results: list[ToolResult], *, retryable: bool = False,
+              failure_code: str, failure_detail: dict[str, Any] | None = None) -> AgentResult:
         """将请求收敛到失败或不确定状态，避免重放可能已发生的外部副作用。"""
         with self._lock:
             self._pending.pop(task_id, None)
@@ -946,7 +952,10 @@ class AgentCore:
                                                        "status": TaskStatus.FAILED.value, "error": error})
         except Exception:
             error += "; failure audit could not be written"
-        response = terminal_response("failed", tuple(_result_data(item) for item in results))
+        failure_data = {"failure_code": failure_code, "failure_detail": failure_detail or {}}
+        response = failure_reason(failure_data)
+        if results:
+            response += "已保留工具执行记录，请先核对已完成的操作，再继续剩余步骤。"
         if failure_code == 'planning_output_invalid':
             response = '模型返回的答复格式不正确，自动纠正后仍未成功，请重新发送这条消息。'
             if results:
@@ -960,7 +969,7 @@ class AgentCore:
                 return self._cancelled_result(task_id, results)
             self.tasks.update_status(task_id, TaskStatus.FAILED,
                                      result={"response": response, "tool_results": [_result_data(item) for item in results], "retryable_model_failure": retryable,
-                                             **({'failure_code': failure_code} if failure_code else {})}, error=error)
+                                             **failure_data}, error=error)
         except Exception:
             error += "; Failed task state could not be persisted"
         return AgentResult(task_id, TaskStatus.FAILED, response, tuple(results), error=error)

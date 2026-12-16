@@ -63,12 +63,10 @@ def _create_core(config: AppConfig | None = None, *, planner: Planner | None = N
     llm: LLMProvider
     if settings.llm.provider == "offline":
         llm = OfflineLLMProvider()
-    elif settings.llm.provider == "openai" and not settings.llm.ready:
-        llm = UnavailableLLMProvider()
-    elif settings.llm.provider == "openai" and settings.llm.ready:
+    elif settings.llm.ready:
         llm = OpenAILLMProvider(settings.llm)
     else:
-        raise ConfigError("llm.provider must be offline or openai")
+        llm = UnavailableLLMProvider()
     selected_planner = planner if planner is not None else LLMPlanner(llm, max_tool_steps=settings.agent.max_tool_steps)
     sandbox = WorkspaceSandbox(settings.sandbox.workspace_dir,
                                max_file_bytes=settings.sandbox.max_file_bytes)
@@ -102,7 +100,7 @@ def _create_core(config: AppConfig | None = None, *, planner: Planner | None = N
         evaluator = memory_evaluator
         if evaluator is None and settings.memory.mode != "paused":
             evaluation_llm: LLMProvider = llm
-            if settings.llm.provider == "openai" and settings.llm.ready:
+            if settings.llm.supported and settings.llm.ready:
                 evaluation_llm = OpenAILLMProvider(settings.llm,
                     timeout_seconds=settings.memory.evaluation_timeout_seconds,
                     max_output_tokens=settings.memory.evaluation_max_output_tokens)

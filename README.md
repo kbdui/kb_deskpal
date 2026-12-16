@@ -1,6 +1,6 @@
 # Deskpal
 
-面向 Windows 的角色聊天与桌宠 Agent，提供 Qt 图形界面和命令行。Python 3.11+；包版本仍为 `0.5.0rc1`，历史文档中的版本编号不表示当前发布版本。
+面向 Windows 的角色聊天与桌宠 Agent，提供 Qt 图形界面和命令行。需要 Python 3.11 或更高版本。当前版本为 `v0.12.0`。
 
 截至 2026-10-30，人格、记忆与多轮执行重构 **Phase 01–05 已实现并完成各阶段定向隔离验证，Phase 06 整体验收待进行**。真实模型效果、原生桌面操作与完整回归不能由阶段通过数替代。当前全量测试基线及整理后的结果见[整理记录](docs/maintenance/2026-10-30-repository-cleanup.md)。
 
@@ -13,7 +13,7 @@ python -m pip install -r requirements-gui.txt -c constraints/windows-py312-gui.t
 python -m deskpal.gui --config config.toml
 ```
 
-缺配置时可启动配置向导。默认使用云模型连接，在设置中填写服务、模型和 API 密钥；本地模型连接也在设置中选择。凭据、模型权重及业务数据库不随仓库分发。截图和本地语义检索分别使用可选依赖分组，见[快速开始](docs/user-guide/quick-start.md)。
+缺配置时可启动配置向导。当前使用 DeepSeek 官方接口和 `deepseek-flash`，在“设置 → 模型连接”填写 DeepSeek API 密钥即可。凭据、模型权重及业务数据库不随仓库分发。截图和本地语义检索分别使用可选依赖分组，见[快速开始](docs/user-guide/quick-start.md)。
 
 仅后端可安装 `requirements.txt`，执行 `python -m deskpal --help`。固定命令演示需要明确选择 offline provider，不等同于模型理解能力。
 

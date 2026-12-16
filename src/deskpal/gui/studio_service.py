@@ -6,12 +6,11 @@ from PySide6.QtCore import Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QFileDialog
 
-from .maintenance import MaintenanceBridge
+from .maintenance_bridge import MaintenanceBridge
 from .studio_surface import StudioSurface
 
 CONNECTION_FIELDS = (
-    "provider", "execution_location", "protocol", "credential_mode", "model", "base_url",
-    "api_key_env", "timeout_seconds", "request_use_default", "expression_output_format",
+    "request_use_default",
     "data_dir", "memory_mode", "embedding_provider", "model_cache_dir",
 )
 
@@ -53,6 +52,7 @@ class StudioServiceWindow(StudioSurface):
 
     def status_message(self, text: str) -> None:
         self.status_text = text
+        self.message = ""
         self._publish()
 
     def _publish(self) -> None:
@@ -113,6 +113,8 @@ class StudioServiceWindow(StudioSurface):
             return
         else:
             self.receipt = data
+            if operation == "connection_test":
+                self.message = "DeepSeek 连接正常。"
             if operation == "profile_backup":
                 self.message = "档案备份已保存。"
         self._publish()
@@ -184,20 +186,35 @@ class StudioServiceWindow(StudioSurface):
     def _save_connection(self, args: dict) -> None:
         if not self.result:
             return
+        from deskpal.config import deepseek_connection
+
         values = {key: args[key] for key in CONNECTION_FIELDS if key in args}
-        try:
-            values["timeout_seconds"] = float(values["timeout_seconds"])
-        except (KeyError, ValueError, TypeError):
-            self.status_message("请输入有效的超时秒数。")
-            return
-        values["request_use_default"] = values.get("request_use_default") == "true"
+        if "request_use_default" in values:
+            values["request_use_default"] = values["request_use_default"] == "true"
         repair = self.result.get("config_exists") and self.result.get("config_valid") is False
         if repair and args.get("confirm_repair") != "on":
             self.status_message("请确认重建损坏的配置。")
             return
         secret = args.pop("secret", "")
+        connection = self.result.get("connection", {})
+        action = "replace" if secret else "remove" if args.get("remove") is True else "keep"
+        if action != "keep" and connection.get("credential_locked"):
+            self.status_message("请先移除环境变量中的连接覆盖设置。")
+            return
+        if action == "replace":
+            from deskpal.credentials import CredentialStoreError, WindowsCredentialStore
+            try:
+                WindowsCredentialStore.validate_secret(secret)
+            except CredentialStoreError:
+                self.status_message("请输入有效的 DeepSeek API 密钥。")
+                return
+            values.update(deepseek_connection(), credential_mode="system_vault")
+        elif action == "keep" and (repair or not self.result.get("config_exists")):
+            values.update(deepseek_connection())
+            values["credential_mode"] = "system_vault" if repair else self.result.get("values", {}).get(
+                "credential_mode", "system_vault")
         parameters = {"values": values, "expected_revision": self.result.get("revision"),
-                      "credential_action": args.get("credential_action", "keep")}
+                      "credential_action": action}
         if repair:
             parameters["confirm"] = True
         self._send("setup_repair" if repair else "setup_save", parameters, secret if isinstance(secret, str) else "")

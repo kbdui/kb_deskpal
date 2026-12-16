@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from deskpal._json import snapshot_json as _json_copy
+from deskpal.llm.calls import planning_provider
 from deskpal.llm.budget import fit_references, MESSAGE_BYTES, REFERENCE_BYTES
 from deskpal.llm.models import ChatMessage, LLMResponse
 from deskpal.llm.ports import LLMProvider
@@ -135,7 +136,7 @@ class LLMPlanner:
     def __init__(self, llm: LLMProvider, *, max_tool_steps: int = 8) -> None:
         if type(max_tool_steps) is not int or max_tool_steps <= 0:
             raise ValueError("max_tool_steps must be a positive integer")
-        self.llm = llm
+        self.llm = planning_provider(llm)
         self.max_tool_steps = max_tool_steps
 
     def plan(self, request: str, *, memories: Sequence[MemoryRecord] = (),

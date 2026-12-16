@@ -37,6 +37,7 @@ class AttentionCapacityReached(WorkflowBlocked):
 
 class ProactiveCoordinator:
     MIN_INTERVAL = 900
+    FREE_RETRY_SECONDS = (60, 180)
     MAX_ATTENTIONS = 1000
 
     def __init__(self, app: Any, policy: NotificationPolicy, *, clock: Callable[[], datetime] | None = None) -> None:
@@ -80,6 +81,8 @@ class ProactiveCoordinator:
             if not enabled:
                 if name == 'fallback':
                     self._meta('pending_review', '')
+                if name == 'reflection':
+                    self._meta('free_reflection_run', '')
                 db.execute("UPDATE attention SET status='cancelled' WHERE method=? AND status IN ('pending','running','blocked')", (name,))
 
     def end_attention(self, id: str, expected_status: str, command_id: str) -> dict[str, Any]:
@@ -294,6 +297,7 @@ class ProactiveCoordinator:
             if prior['free_enabled'] != free_enabled or prior['interval_hours'] != interval_hours:
                 next_opportunity = (self.clock() + timedelta(hours=interval_hours)).isoformat() if free_enabled else ''
                 self._meta('reflection_next', next_opportunity)
+                self._meta('free_reflection_run', '')
             self._meta('reflection_settings', canonical(settings))
         return settings
 
@@ -590,11 +594,63 @@ class ProactiveCoordinator:
             basis = canonical(dict(reason=item['basis'], **schedule))
         return basis, policy
 
+    def _submit_free(self, now: datetime, due: str, expires: str, attempt: int) -> str:
+        from .topics import reflection_basis
+
+        goal = '结合自己的身份、兴趣、相关经历与未完成的思考，自主选择一个值得探索的方向；没有新想法可以安静结束。'
+        # 重试重新取得当前允许的资料，不保存或回放旧提示词。
+        basis, policy = reflection_basis(self.app)
+        key = 'reflection:free:' + due + (f':retry:{attempt}' if attempt > 1 else '')
+        task_id = self.app.submit_proactive(goal, basis, key, use_policy=policy).id
+        self._meta('free_reflection_run', canonical(dict(task_id=task_id, due=due,
+            expires=expires, attempt=attempt, started=now.isoformat())))
+        return task_id
+
+    def _retry_free(self, db: sqlite3.Connection, now: datetime) -> bool:
+        """一个空闲机会只占一次额度。等待期间释放 worker，重启后沿用原截止时间。"""
+        from deskpal.conversation.projection import quiet_reflection_failure
+
+        saved = self._meta('free_reflection_run')
+        if not saved:
+            return False
+        run = json.loads(saved)
+        task_id = run['task_id']
+        row = db.execute("""SELECT status,result,updated_at FROM task
+            WHERE id=? AND scrubbed=0 AND cancel_requested=0
+              AND privacy_epoch=(SELECT epoch FROM privacy_control WHERE id=1)""", (task_id,)).fetchone()
+        if row and row['status'] in ('Created', 'Planning', 'Running'):
+            return False
+        result = json.loads(row['result'] or '{}') if row and row['status'] == 'Failed' else None
+        if (not result or not result.get('retryable_model_failure')
+                or result.get('failure_code') not in {'network', 'timeout', 'rate_limit', 'http_transient'}
+                or run['attempt'] > len(self.FREE_RETRY_SECONDS)
+                or now >= datetime.fromisoformat(run['expires'])
+                or not quiet_reflection_failure(db, task_id)
+                or db.execute("SELECT 1 FROM decision_round WHERE task_id=?", (task_id,)).fetchone()):
+            self._meta('free_reflection_run', '')
+            return False
+        if not run.get('retry_at'):
+            finished = max(datetime.fromisoformat(row['updated_at']), datetime.fromisoformat(run['started']))
+            retry_at = finished + timedelta(seconds=self.FREE_RETRY_SECONDS[run['attempt'] - 1])
+            if retry_at >= datetime.fromisoformat(run['expires']):
+                self._meta('free_reflection_run', '')
+                return False
+            run['retry_at'] = retry_at.isoformat()
+            self._meta('free_reflection_run', canonical(run))
+            self.store.record_event('proactive_retry_scheduled', task_id, {'due_at': run['retry_at']})
+        if now < datetime.fromisoformat(run['retry_at']):
+            return False
+        next_id = self._submit_free(now, run['due'], run['expires'], run['attempt'] + 1)
+        self.store.record_event('character_reflection_submitted', next_id)
+        return True
+
     def _think(self) -> bool:
         """低频空闲机会与模型安排共用预算，不把通知暂停等同于暂停内部思考。"""
         now = self.clock()
         with self.app._dispatcher.control(), self.store.transaction() as db:
             settings = self.reflection_settings()
+            if settings['free_enabled'] and self._retry_free(db, now):
+                return True
             interval = timedelta(hours=settings['interval_hours'])
             stamps = [s for s in json.loads(self._meta('reflection_runs') or '[]')
                 if datetime.fromisoformat(s) > now - timedelta(days=1)]
@@ -614,11 +670,7 @@ class ProactiveCoordinator:
                 if task_id is None:
                     return False
             elif due and now >= datetime.fromisoformat(due):
-                goal = '结合自己的身份、兴趣、相关经历与未完成的思考，自主选择一个值得探索的方向；没有新想法可以安静结束。'
-                from .topics import reflection_basis
-                basis, policy = reflection_basis(self.app)
-                key = 'reflection:free:' + due
-                task_id = self.app.submit_proactive(goal, basis, key, use_policy=policy).id
+                task_id = self._submit_free(now, due, (now + interval).isoformat(), 1)
             else:
                 return False
             # 预留次数与实际提交同一事务；失败回滚，不在重启后补做全部积压。

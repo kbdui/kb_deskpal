@@ -5,6 +5,8 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
+from deskpal.response.failures import failure_reason
+
 if TYPE_CHECKING:
     from deskpal.application.service import ApplicationService
 
@@ -120,7 +122,8 @@ def _enrich(db: sqlite3.Connection, item: dict[str, Any], changed_reviews: set[s
 
     task_id = item.get('task_id')
     if task_id:
-        task = db.execute("""SELECT status,CASE WHEN json_valid(result) THEN json_extract(result,'$.final_action') END AS action,
+        task = db.execute("""SELECT status,error,CASE WHEN json_valid(result) THEN json_extract(result,'$.final_action') END AS action,
+            CASE WHEN json_valid(result) THEN json_extract(result,'$.failure_detail') END AS detail,
             CASE WHEN json_valid(result) THEN json_extract(result,'$.failure_code') END AS failure_code
             FROM task WHERE id=? AND scrubbed=0""", (task_id,)).fetchone()
         if task is None:
@@ -133,9 +136,14 @@ def _enrich(db: sqlite3.Connection, item: dict[str, Any], changed_reviews: set[s
                 item['status'] = 'quiet'
             elif task['action'] == 'answer':
                 item['status'] = 'no_message'
-        if task['status'] == 'Failed' and task['failure_code'] == 'planning_output_invalid':
-            item['failure_reason'] = '模型输出格式不正确，自动纠正后仍未通过。'
+        if task['status'] == 'Failed':
+            item['failure_reason'] = failure_reason(dict(failure_code=task['failure_code'],
+                failure_detail=json.loads(task['detail'] or '{}')), task['error'])
         if item['category'] == 'reflection':
+            retry = db.execute("SELECT value FROM proactive_meta WHERE key='free_reflection_run'").fetchone()
+            run = json.loads(retry[0]) if retry and retry[0] else {}
+            if run.get('task_id') == task_id and run.get('retry_at'):
+                item['retry_at'] = run['retry_at']
             reflection = db.execute("""SELECT s.items FROM context_snapshot s JOIN dependency_version v
                 ON v.kind='reflection' AND v.object_id=s.task_id AND v.active=1
                 WHERE s.task_id=? AND s.purpose='reflection'""", (task_id,)).fetchone()

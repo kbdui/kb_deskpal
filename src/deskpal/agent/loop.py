@@ -38,7 +38,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
     while True:
         if round_index >= 8 or elapsed + monotonic() - started > 180:
             return cast(AgentResult, core._fail(task_id,
-                "本任务已达到轮数或处理时长上限；已完成操作保留，请仅提出尚未完成的要求。", results))
+                "本任务已达到轮数或处理时长上限；已完成操作保留，请仅提出尚未完成的要求。", results, failure_code="round_limit"))
         group = all_calls[completed:]
         rejections = journal.rejected_authorizations(task_id) if journal else ()
         if rejections:
@@ -49,9 +49,9 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
             return Plan(plan.reply, (), plan.action, organize_memory=plan.organize_memory, memory_requests=plan.memory_requests)
         awaiting_reply = False
         if len(all_calls) > core.max_tool_steps:
-            return cast(AgentResult, core._fail(task_id, "任务计划超过工具步骤上限；已完成操作保留，请仅提出尚未完成的要求。", results))
+            return cast(AgentResult, core._fail(task_id, "任务计划超过工具步骤上限；已完成操作保留，请仅提出尚未完成的要求。", results, failure_code="tool_limit"))
         if len(group) > 1 and any(call.name == 'work_checkpoint' for call in group):
-            return cast(AgentResult, core._fail(task_id, "阶段续办需要单独登记，本组未执行。", results))
+            return cast(AgentResult, core._fail(task_id, "阶段续办需要单独登记，本组未执行。", results, failure_code="checkpoint_group"))
         context = ToolContext(task_id, core.workspace_dir, authorization, high_risk)
         specs = {spec.name: spec for spec in core.tools.list_tools()}
         required: list[str] = []
@@ -72,7 +72,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
             fingerprint = (call.name, _canonical(call.arguments))
             if call.name not in read_only and (fingerprint in seen or fingerprint in group_seen):
                 return cast(AgentResult, core._fail(task_id,
-                    "模型重复提出已经处理的操作，已阻止重复执行。已完成操作保留；请仅提出尚未完成的要求。", results))
+                    "模型重复提出已经处理的操作，已阻止重复执行。已完成操作保留；请仅提出尚未完成的要求。", results, failure_code="duplicate_operation"))
             group_seen.add(fingerprint)
             try:
                 core.tools.check_permission(call, context)
@@ -123,7 +123,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                 journal.finish_step(attempt.id, result)
             results.append(result)
             if result.outcome == "unknown":
-                return cast(AgentResult, core._fail(task_id, "操作结果未知，未重新执行或继续后续操作。", results))
+                return cast(AgentResult, core._fail(task_id, "操作结果未知，未重新执行或继续后续操作。", results, failure_code="unknown_outcome"))
             if call.name == "role_update" and result.success and core._interaction:
                 prepared = core._interaction.refresh_role(task_id, result.output["revision"])
                 if journal:
@@ -183,12 +183,12 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                 core._refresh_web_results(task_id, results)
         core._boundary(task_id)
         if staged and next_plan.steps:
-            return cast(AgentResult, core._fail(task_id, "登记续办后仍提出额外操作，已停止后续执行。", results))
+            return cast(AgentResult, core._fail(task_id, "登记续办后仍提出额外操作，已停止后续执行。", results, failure_code="checkpoint_extra"))
         if len(all_calls) + len(next_plan.steps) > core.max_tool_steps:
             # Never persist an over-budget plan as though user confirmation
             # could make it executable on this task or after a restart.
             return cast(AgentResult, core._fail(task_id,
-                "模型提出的后续操作超过本任务步骤上限；已完成操作保留，请仅提出尚未完成的要求。", results))
+                "模型提出的后续操作超过本任务步骤上限；已完成操作保留，请仅提出尚未完成的要求。", results, failure_code="tool_limit"))
         if journal:
             snapshot = journal.save_round(task_id, next_plan, tuple(core.tools.list_tools()),
                 str(core.workspace_dir), core._task_dependencies.get(task_id, ()))

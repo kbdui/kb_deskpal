@@ -149,19 +149,18 @@ def test_schema_eight_upgrade_keeps_original_timeline_and_backup(tmp_path):
         db.close()
 
 
-@pytest.mark.parametrize('surface', ['studio', 'mobile'])
-def test_composer_target_selection_survives_refresh_and_never_falls_back_on_stale(surface):
+def test_mobile_composer_target_selection_survives_refresh_and_never_falls_back_on_stale():
     node = shutil.which('node')
     if node is None:
         pytest.skip('Node.js unavailable')
     root = Path(__file__).resolve().parents[3]
-    path = root / ('src/deskpal/gui/assets/studio/studio.js' if surface == 'studio' else 'src/deskpal/mobile/assets/mobile.js')
+    path = root / 'src/deskpal/mobile/assets/mobile.js'
     source = path.read_text(encoding='utf-8')
     start = source.index('function replyTarget(')
     end = source.index('function selectReplyTarget(', start)
     function = source[start:end]
-    variable = 'state.chat' if surface == 'studio' else 'S.conversation'
-    key = 'awaitingInput' if surface == 'studio' else 'awaiting_input'
+    variable = 'S.conversation'
+    key = 'awaiting_input'
     setup = "const state={chat:{id:'chat'}};const S={id:'chat',conversation:{},loaded:true};const replyTargets=new Map();"
     script = setup + function + f"""
     const assert=require('node:assert/strict');

@@ -14,7 +14,7 @@ from deskpal.gui.bridge import ApplicationBridge
 from deskpal.gui.channel import Channel
 from deskpal.gui.host import DesktopHost
 from deskpal.gui import startup
-from tests.support.studio import edit_draft, evaluate
+from tests.support.studio import edit_draft, named, visible_text
 from deskpal.gui.preferences import GuiPreferences
 from deskpal.planner.models import Plan
 from deskpal.tools.models import ToolCall
@@ -230,7 +230,7 @@ def test_declined_exit_keeps_draft_and_reentrant_confirmation_is_guarded(qtbot, 
         host.window.request_exit()
         assert len(confirmations) == 1
         assert host.bridge.state == "Ready" and host.window.isVisible()
-        assert evaluate(qtbot, host.window, "document.querySelector('[data-form=message] textarea').value") == draft
+        assert named(host.window, "composer").property("text") == draft
         assert host.window.chat_coordinator.draft(host.window.identity).text == draft
         host.window.request_exit()
         qtbot.waitUntil(lambda: host.bridge.state in {"Closing", "Closed"})

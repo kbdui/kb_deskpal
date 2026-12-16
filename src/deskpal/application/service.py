@@ -402,7 +402,7 @@ class ApplicationService:
                expected_context_epoch: int | None = None, desktop_user: bool = False) -> Task:
         self._ready()
         if not self.config.llm.ready:
-            raise WorkflowBlocked("模型连接尚未配置，请在设置 → 模型与连接中完成配置。")
+            raise WorkflowBlocked("模型连接尚未配置，请在设置 → 模型连接中填写 DeepSeek API 密钥。")
         resolved_policy = ("cloud_allowed" if self.config.llm.request_use_default else "local_only") if use_policy is None else use_policy
         if expected_context_epoch is not None:
             if expected_conversation_epoch is not None and expected_conversation_epoch != expected_context_epoch:

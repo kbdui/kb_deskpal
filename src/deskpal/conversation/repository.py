@@ -15,6 +15,8 @@ from deskpal.tasks.models import utc_now
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.workflow.store import WorkflowStore, canonical
 
+from deskpal.response.failures import failure_reason
+from .projection import quiet_reflection_failure
 from .attachments import workspace_files
 from .models import ConversationRef, ConversationTurn
 from .runtime import ConversationConflict, MAX_HISTORY_BYTES, MAX_TURNS
@@ -22,19 +24,27 @@ from .summary import validate_summary
 
 MAX_DIRECTORY_ENTRIES = 10000
 MAX_TIMELINE_ITEMS = 100000
-_PLANNING_FAILED = "(t.status='Failed' AND json_extract(t.result,'$.failure_code')='planning_output_invalid')"
+_SYSTEM_FAILURE = "(t.status='Failed')"
 
 
-def _planning_notice(conn: sqlite3.Connection, task_id: str) -> tuple[str, bool]:
+def _failure_notice(conn: sqlite3.Connection, task_id: str) -> tuple[str, bool]:
+    if quiet_reflection_failure(conn, task_id):
+        return "", False
+    task = conn.execute("""SELECT error,json_extract(result,'$.failure_code') AS code,
+        json_extract(result,'$.failure_detail') AS detail FROM task WHERE id=?""", (task_id,)).fetchone()
+    detail = json.loads(task["detail"] or "{}")
+    text = failure_reason(dict(failure_code=task["code"], failure_detail=detail), task["error"])
     counts = conn.execute(
         "SELECT count(*), count(CASE WHEN status='Succeeded' THEN 1 END) FROM attempt WHERE task_id=?",
         (task_id,)).fetchone()
-    text = "没能生成这轮答复。"
     if counts[0]:
         completed = f"已完成 {counts[1]} 项工具操作，结果仍保留。" if counts[1] else "已保留工具执行记录。"
         return text + completed + "如需继续，请先核对执行记录，再只提出尚未完成的部分。", True
     proactive = conn.execute("SELECT 1 FROM task_origin WHERE task_id=? AND kind='proactive'", (task_id,)).fetchone()
-    return text + "本轮没有执行工具。" + ("" if proactive else "你可以重新发送原问题。"), False
+    if not proactive and task["code"] in {"network", "timeout", "rate_limit", "http_transient",
+                                         "planning_output_invalid", "empty_output", "invalid_response"}:
+        return text + "本轮没有执行工具，你可以重新发送原问题。", False
+    return text + "本轮没有执行工具。", False
 
 
 class ConversationRepository:
@@ -338,7 +348,7 @@ class ConversationRepository:
             ascending = after is not None
             relation, anchor = (">", after) if ascending else ("<", before if before is not None else conversation["next_sequence"])
             order = "ASC" if ascending else "DESC"
-            rows = conn.execute(f"SELECT i.*,t.status,t.revision AS task_revision,t.cancel_requested,{_PLANNING_FAILED} AS planning_failed FROM (SELECT * FROM conversation_item UNION ALL SELECT * FROM conversation_exchange) i LEFT JOIN task t ON t.id=i.task_id WHERE i.conversation_id=? AND i.sequence{relation}? ORDER BY i.sequence {order} LIMIT ?",
+            rows = conn.execute(f"SELECT i.*,t.status,t.revision AS task_revision,t.cancel_requested,{_SYSTEM_FAILURE} AS system_failure,CASE WHEN {_SYSTEM_FAILURE} THEN json_extract(t.result,'$.failure_code') END AS failure_code FROM (SELECT * FROM conversation_item UNION ALL SELECT * FROM conversation_exchange) i LEFT JOIN task t ON t.id=i.task_id WHERE i.conversation_id=? AND i.sequence{relation}? ORDER BY i.sequence {order} LIMIT ?",
                                 (identity, anchor, limit + 1)).fetchall()
             chosen = rows[:limit]
             items: list[dict[str, Any]] = []
@@ -347,11 +357,12 @@ class ConversationRepository:
             remaining = 2 * 1024 * 1024
             for row in chosen:
                 item = {key: row[key] for key in ("id", "conversation_id", "sequence", "kind", "task_id", "revision", "body", "use_policy", "created_at", "redacted_at")}
-                is_notice = bool(row["planning_failed"] and not row["redacted_at"]
+                is_notice = bool(row["system_failure"] and not row["redacted_at"]
                                  and row["id"] == row["task_id"] + ":assistant_message")
                 if is_notice:
-                    item["kind"] = "system_notice"
-                    item["body"], item["has_execution_record"] = _planning_notice(conn, row["task_id"])
+                    item["body"], item["has_execution_record"] = _failure_notice(conn, row["task_id"])
+                    if item["body"]:
+                        item["kind"] = "system_notice"
                 body = str(item["body"])
                 encoded = body.encode("utf-8")
                 budget = min(32768, remaining)
@@ -360,8 +371,8 @@ class ConversationRepository:
                 item["body"] = encoded[:budget].decode("utf-8", errors="ignore")
                 remaining -= len(str(item["body"]).encode("utf-8"))
                 item["task"] = {"id": row["task_id"], "status": row["status"], "revision": row["task_revision"], "cancel_requested": bool(row["cancel_requested"])} if row["task_id"] else None
-                if row["planning_failed"] and not row["redacted_at"]:
-                    item["task"]["failure_code"] = "planning_output_invalid"
+                if row["system_failure"] and not row["redacted_at"]:
+                    item["task"]["failure_code"] = row["failure_code"] or "provider_error"
                 plan = conn.execute("SELECT canonical_json FROM immutableplan WHERE task_id=? AND scrubbed=0", (row["task_id"],)).fetchone()
                 has_steps = plan is not None and bool(json.loads(plan[0]).get("steps"))
                 if (plan is not None and body and not row["redacted_at"] and row["kind"] == "assistant_message"
@@ -369,8 +380,10 @@ class ConversationRepository:
                     attachments = workspace_files(conn, row["task_id"])
                     if attachments:
                         item["attachments"] = attachments
-                item["visible"] = row["kind"] != "task_card" or (not row["planning_failed"] and (
+                item["visible"] = row["kind"] != "task_card" or (not row["system_failure"] and (
                     row["status"] in {"Waiting", "NeedsReview", "Uncertain", "Paused", "AwaitingInput"} or has_steps))
+                if is_notice and not body:
+                    item["visible"] = False
                 items.append(item)
             if not ascending:
                 items.reverse()
@@ -406,7 +419,7 @@ class ConversationRepository:
                 JOIN task t ON t.id=i.task_id AND t.scrubbed=0
                 JOIN immutableplan p ON p.task_id=t.id AND p.scrubbed=0
                 WHERE i.id=? AND i.conversation_id=? AND i.kind='assistant_message' AND i.redacted_at IS NULL
-                AND (i.body<>'' OR {_PLANNING_FAILED})""", (item_id, identity)).fetchone()
+                AND (i.body<>'' OR {_SYSTEM_FAILURE})""", (item_id, identity)).fetchone()
             if row is not None:
                 for attachment in workspace_files(conn, row['task_id']):
                     if attachment['id'] == attachment_id:
@@ -451,7 +464,7 @@ class ConversationRepository:
             self._row(conn, identity, epoch)
             privacy_epoch = self._meta(conn)["privacy_epoch"]
             terms = tuple(term.lower() for term in search_terms[:8] if term)
-            assistant_text = f"CASE WHEN {_PLANNING_FAILED} THEN '' ELSE a.body END"
+            assistant_text = f"CASE WHEN {_SYSTEM_FAILURE} THEN '' ELSE a.body END"
             matches = " OR ".join(f"instr(lower(COALESCE(u.body,'')),?)>0 OR instr(lower({assistant_text}),?)>0 OR EXISTS(SELECT 1 FROM conversation_exchange e WHERE e.task_id=r.task_id AND e.redacted_at IS NULL AND instr(lower(e.body),?)>0)" for _ in terms)
             search_filter = " AND (" + matches + ")" if matches else ""
             search_args = tuple(term for term in terms for _ in range(3))

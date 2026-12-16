@@ -9,8 +9,7 @@ from PySide6.QtCore import QObject, QTimer, Slot
 from PySide6.QtWidgets import QApplication
 
 from .host import DesktopHost
-from .maintenance import MaintenanceBridge
-from .profiles import profile_bridge
+from .maintenance_bridge import MaintenanceBridge, profile_bridge
 from .startup import StartupRegistration
 from .studio_service import StudioMaintenanceWindow, StudioProfileWindow
 

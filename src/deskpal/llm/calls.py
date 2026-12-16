@@ -1,6 +1,7 @@
 """任务绑定的模型调用；规划有总预算，其余用途保持单次边界。"""
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import asdict
 import json
 from threading import RLock
@@ -13,12 +14,21 @@ from deskpal.tools.models import ToolResult, ToolSpec
 from .errors import LLMError
 from .models import ChatMessage, LLMResponse
 from .ports import LLMProvider
-from .providers import OfflineLLMProvider, UnavailableLLMProvider
+from .providers import OfflineLLMProvider, OpenAILLMProvider, UnavailableLLMProvider
 from .diagnostics import failure, sanitize
 
 
 _T = TypeVar("_T")
 _PURPOSES = frozenset({"context_understanding", "planning", "expression", "memory_evaluation", "plugin_expression"})
+
+
+def planning_provider(provider: LLMProvider) -> LLMProvider:
+    """为规划保留至少两分钟，其他用途继续使用原连接的超时。"""
+    if isinstance(provider, OpenAILLMProvider) and provider.timeout_seconds < 120:
+        client = copy(provider)
+        client.timeout_seconds = 120.0
+        return client
+    return provider
 
 
 class ModelCallGateway:
@@ -38,6 +48,9 @@ class ModelCallGateway:
         self._diagnose = diagnose
         self._latest: dict[tuple[str, str], str] = {}
         self._providers = dict(providers or {})
+        planning = planning_provider(self._providers.get("planning", provider))
+        if planning is not provider:
+            self._providers["planning"] = planning
         if not set(self._providers) <= _PURPOSES:
             raise ValueError("Unknown model purpose")
         self._lock = RLock()

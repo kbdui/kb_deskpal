@@ -1,0 +1,168 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+RowLayout {
+    id: chatPage
+    spacing:0
+    objectName:"chatView"
+    property bool records:false
+    property bool expanded:false
+    property string task:""
+    property int sideWidth:hub.prefs.execution_width||410
+    readonly property bool overlayMode:width<840 || expanded
+    function closeSide() { records=false; expanded=false; task=""; hub.send("close-records") }
+    function adjustWidth(value,save) {
+        sideWidth=Math.max(340,Math.min(720,width-430,Math.round(value)))
+        if(save)hub.pref("execution_width",sideWidth)
+    }
+    Connections {
+        target:hub
+        function onResult(kind,d) {
+            if(kind==="record" && !hub.pet) { chatPage.records=true; chatPage.task=d.id }
+            if(kind==="clear" || kind==="route" || (kind==="chat" && sessions.current!==d.id)) {
+                nameField.clear(); sessions.current=hub.chat.id||""; sessions.close(); manage.close(); chatPage.records=false; chatPage.expanded=false; chatPage.task=""
+            }
+        }
+    }
+    onVisibleChanged:if(!visible && records) closeSide()
+    ColumnLayout {
+        Layout.fillWidth:true; Layout.fillHeight:true
+        Layout.margins:hub.pet?10:Math.min(24,chatPage.width*0.03)
+        visible:!chatPage.overlayMode || !chatPage.records
+        spacing:Theme.gap
+        RowLayout {
+            Avatar { visible:!hub.pet }
+            Button {
+                id:sessionBtn; objectName:"sessionMenu"
+                text:(hub.chat.title||"日常聊天")
+                contentItem:RowLayout {
+                    Label { text:sessionBtn.text; font:sessionBtn.font; color:Theme.ink; textFormat:Text.PlainText; Layout.fillWidth:true; elide:Text.ElideRight }
+                    Label { text:"\ue70d"; font.family:desktop.icons; font.pixelSize:12; color:Theme.muted }
+                }
+                font.pixelSize:hub.pet?16:19; font.bold:true; flat:true
+                Layout.maximumWidth:Math.max(120,chatPage.width-245)
+                onClicked:sessions.open()
+                Popup {
+                    id:sessions
+                    property string current:""
+                    y:sessionBtn.height+4; width:Math.min(290,hub.width-50)
+                    height:Math.min(list.contentHeight+118,hub.height-110)
+                    ColumnLayout {
+                        anchors.fill:parent
+                        RowLayout {
+                            Caption { text:hub.chat.archived?"已归档会话":"会话"; muted:true }
+                            Button { text:"+ 新建"; flat:true; visible:!hub.chat.archived; onClicked:manage.showFor(false) }
+                        }
+                        ListView {
+                            id:list; clip:true; Layout.fillHeight:true; Layout.fillWidth:true
+                            model:(hub.chat.sessions||[]).filter(s=>!!s.archived===!!hub.chat.archived).sort((a,b)=>Number(b.id===hub.chat.default)-Number(a.id===hub.chat.default))
+                            delegate:NavItem {
+                                required property var modelData
+                                width:list.width; text:modelData.title; selected:modelData.id===hub.chat.id
+                                glyph:modelData.id===hub.chat.default?"\ue718":""
+                                onClicked:{ sessions.close(); hub.send("session",{id:modelData.id}) }
+                            }
+                            footer:Button { text:"加载更多"; visible:!!hub.chat.moreSessions; height:visible?implicitHeight:0; onClicked:hub.send("more-sessions") }
+                            ScrollBar.vertical: ScrollBar {}
+                        }
+                        Button { flat:true; text:hub.chat.archived?"返回会话列表":"查看已归档会话"; onClicked:hub.send("archived-sessions") }
+                    }
+                }
+            }
+            ToolButton { visible:!!hub.chat.id && hub.chat.id!==hub.chat.default; objectName:"sessionManage"; text:"⋯"; Accessible.name:"管理会话"; onClicked:manage.showFor(true) }
+            Item { Layout.fillWidth:true }
+            Button { text:hub.pet?"展开":"执行记录"; onClicked:hub.pet?hub.send("expand-chat"):chatPage.records?chatPage.closeSide():hub.send("records") }
+        }
+        Rectangle { Layout.fillWidth:true; height:1; color:Theme.line }
+        ListView {
+            id:thread
+            objectName:"timeline"
+            Layout.fillHeight:true; Layout.fillWidth:true
+            spacing:Theme.compact?10:18; clip:true; cacheBuffer:500
+            boundsBehavior:Flickable.StopAtBounds
+            property bool follow:true
+            function bottom() { positionViewAtEnd(); follow=true }
+            onContentYChanged: if(moving || bar.pressed) follow=atYEnd || contentHeight+originY-contentY-height<60
+            onContentHeightChanged: if(follow && !moving) Qt.callLater(autoEnd)
+            onHeightChanged:if(follow) Qt.callLater(autoEnd)
+            function autoEnd() { if(follow && !moving) positionViewAtEnd() }
+            ScrollBar.vertical:ScrollBar { id:bar }
+            model:desktop.messages
+            header: Row {
+                spacing:8
+                Button { visible:!!hub.chat.more; flat:true; text:"加载更早记录"; onClicked:{thread.follow=false;hub.send("older")} }
+                Button { visible:!!hub.chat.history; flat:true; text:"回到最新"; onClicked:{thread.follow=true;hub.send("latest")} }
+            }
+            delegate: Message { required property var entry; width:thread.width-14; row:entry }
+            Connections {
+                target:desktop
+                function onScroll(reset,index) {
+                    if(reset) thread.follow=true
+                    if(index>=0) { thread.follow=false; thread.positionViewAtIndex(index,ListView.Center) }
+                    else Qt.callLater(thread.autoEnd)
+                }
+            }
+            RoundButton {
+                anchors.horizontalCenter:parent.horizontalCenter; anchors.bottom:parent.bottom; anchors.bottomMargin:6
+                width:hub.pet?30:38; height:width; z:3
+                visible:thread.contentHeight+thread.originY-thread.contentY-thread.height>130
+                text:"\ue74b"; font.family:desktop.icons; Accessible.name:"回到底部"
+                onClicked:thread.bottom()
+            }
+        }
+        Composer { Layout.fillWidth:true }
+    }
+    Rectangle {
+        objectName:"resizeRecords"
+        activeFocusOnTab:true
+        Keys.onLeftPressed:chatPage.adjustWidth(chatPage.sideWidth+20,true)
+        Keys.onRightPressed:chatPage.adjustWidth(chatPage.sideWidth-20,true)
+        visible:chatPage.records && !chatPage.overlayMode
+        Layout.fillHeight:true; Layout.preferredWidth:6; color:drag.containsMouse?Theme.tint:Theme.canvas
+        MouseArea {
+            id:drag; anchors.fill:parent; hoverEnabled:true; cursorShape:Qt.SplitHCursor
+            property real start
+            onPressed:m=>start=mapToItem(chatPage,m.x,0).x+chatPage.sideWidth
+            onPositionChanged:m=>{ if(pressed)chatPage.adjustWidth(start-mapToItem(chatPage,m.x,0).x,false) }
+            onReleased:hub.send("preference",{key:"execution_width",value:chatPage.sideWidth})
+        }
+    }
+    Records {
+        visible:chatPage.records
+        objectName:"executionPanel"
+        Layout.preferredWidth:chatPage.overlayMode?chatPage.width:Math.min(chatPage.sideWidth,chatPage.width-430)
+        status:hub.chat.recordStates?.[chatPage.task]||""
+        failure:hub.chat.recordFailures?.[chatPage.task]||""
+        expanded:chatPage.expanded
+        canExpand:chatPage.width>=840
+        onToggle:chatPage.expanded=!chatPage.expanded
+        Layout.fillWidth:chatPage.overlayMode; Layout.fillHeight:true
+        entries:hub.chat.records?.[chatPage.task]||[]
+        onClosed:chatPage.closeSide()
+    }
+    Dialog {
+        id:manage; objectName:"sessionDialog"; parent:Overlay.overlay; anchors.centerIn:parent; modal:true
+        width:Math.min(420,hub.width-30)
+        property bool updating:false
+        property string identity:""
+        function showFor(existing) {
+            sessions.close(); updating=existing; identity=hub.chat.id||""
+            nameField.text=existing?hub.chat.title:""; open(); nameField.forceActiveFocus()
+        }
+        title:updating?"管理专项会话":"新建专项会话"
+        ColumnLayout {
+            width:parent.width; spacing:Theme.gap
+            TextField { id:nameField; objectName:"sessionName"; Layout.fillWidth:true; placeholderText:"会话名称"; maximumLength:120; onAccepted:if(save.enabled)save.click() }
+            RowLayout {
+                Button { visible:manage.updating; flat:true; text:"删除"; onClicked:{
+                    let id=manage.identity; manage.close()
+                    hub.confirm("删除会话","「"+hub.chat.title+"」的聊天记录将无法恢复。",()=>hub.send("delete-session",{id}))
+                } }
+                Button { visible:manage.updating; text:hub.chat.sessionArchived?"恢复":"归档"; onClicked:{manage.close();hub.send("archive-session",{id:manage.identity,archived:!hub.chat.sessionArchived})} }
+                Item { Layout.fillWidth:true }
+                Button { id:save; highlighted:true; enabled:!!nameField.text.trim() && (!manage.updating || nameField.text!==hub.chat.title); text:manage.updating?"保存名称":"开始聊天"; onClicked:{manage.close();hub.send(manage.updating?"rename":"new-session",{id:manage.identity,title:nameField.text})} }
+            }
+        }
+    }
+}

@@ -164,7 +164,7 @@ def test_valid_environment_override_is_warning_and_effective_config_can_start(co
     assert result["config_valid"] is True
     assert result["can_start"] is True
     assert result["sources"]["model"] == "environment"
-    assert result["values"]["model"] == ""
+    assert result["values"]["model"] == "deepseek-flash"
     assert result["effective"]["model"] == "synthetic-environment-model"
     assert result["effective"]["data_dir"] == str((tmp_path / "environment-data").resolve())
     assert "environment_override" in {issue["code"] for issue in result["issues"]}
@@ -202,13 +202,13 @@ def test_save_with_offline_startup_override_keeps_selected_cloud_provider(config
     local = service.MaintenanceService(config_path, provider_override="offline")
     before = local.execute("setup_status", {})
     saved = local.execute("setup_save", {
-        "values": {"provider": "openai", "model": "synthetic-cloud-model"},
+        "values": {"provider": "deepseek", "model": "deepseek-flash"},
         "expected_revision": before["revision"],
     })
     assert saved["can_start"] is True
     assert saved["effective"]["provider"] == "offline"
-    assert saved["values"]["provider"] == "openai"
-    assert tomllib.loads(config_path.read_text(encoding="utf-8"))["llm"]["provider"] == "openai"
+    assert saved["values"]["provider"] == "deepseek"
+    assert tomllib.loads(config_path.read_text(encoding="utf-8"))["llm"]["provider"] == "deepseek"
 
 
 @pytest.mark.parametrize("override", ["openai", "", "unexpected"])

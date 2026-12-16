@@ -20,7 +20,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from PySide6.QtCore import QCoreApplication, QEvent, Qt
         from PySide6.QtGui import QIcon
         from PySide6.QtWidgets import QApplication
-        from PySide6.QtWebEngineWidgets import QWebEngineView
+        from PySide6.QtQuickWidgets import QQuickWidget
         from shiboken6 import delete
     except ImportError:
         print("GUI 依赖未安装：请在项目环境运行 python -m pip install -r requirements-gui.txt", file=sys.stderr)

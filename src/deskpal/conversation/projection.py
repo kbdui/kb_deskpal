@@ -8,6 +8,20 @@ from deskpal.workflow.models import WorkflowBlocked
 from deskpal.workflow.store import WorkflowStore, canonical
 
 
+def quiet_reflection_failure(conn: sqlite3.Connection, task_id: str) -> bool:
+    """只有尚未执行操作、尚未与用户交互的自主思考才允许静默失败。"""
+    return conn.execute("""SELECT 1 FROM task_origin o JOIN task t ON t.id=o.task_id
+        WHERE o.task_id=? AND o.kind='proactive'
+          AND (EXISTS(SELECT 1 FROM audit_outbox e WHERE e.task_id=o.task_id AND e.event='character_reflection_submitted')
+               OR (json_valid(o.basis) AND json_extract(o.basis,'$.purpose')='reflection'))
+          AND coalesce(json_array_length(t.result,'$.tool_results'),0)=0
+          AND NOT EXISTS(SELECT 1 FROM attempt a WHERE a.task_id=o.task_id)
+          AND NOT EXISTS(SELECT 1 FROM conversation_exchange x WHERE x.task_id=o.task_id)
+          AND NOT EXISTS(SELECT 1 FROM task_amendment m WHERE m.task_id=o.task_id)
+          AND NOT EXISTS(SELECT 1 FROM audit_outbox e WHERE e.task_id=o.task_id
+                         AND e.event='plan_confirmation_received')""", (task_id,)).fetchone() is not None
+
+
 def publish_task_state(store: WorkflowStore, conn: sqlite3.Connection, task_id: str,
                        status: str, payload: Any, error: str | None) -> None:
     """Runs in the task transition transaction; never synthesizes old history."""
@@ -32,16 +46,24 @@ def publish_task_state(store: WorkflowStore, conn: sqlite3.Connection, task_id: 
         completed = conn.execute("SELECT 1 FROM attempt WHERE task_id=? AND status='Succeeded' LIMIT 1", (task_id,)).fetchone()
         text = ("后续步骤已取消；此前已完成的操作仍然保留，可查看执行记录。" if completed
                 else "请求已取消，没有已完成的工具操作。")
-    planning_failed = status == "Failed" and data.get("failure_code") == "planning_output_invalid"
-    if planning_failed:
+    system_failure = status == "Failed"
+    quiet_failure = status == "Failed" and quiet_reflection_failure(conn, task_id)
+    if quiet_failure:
+        # 与正常安静结束一致，仅撤下本轮预留的空消息与卡片，保留任务及诊断。
+        conn.execute("""DELETE FROM conversation_item WHERE task_id=? AND body=''
+                        AND kind IN ('assistant_message','task_card')""", (task_id,))
+        conn.execute("UPDATE conversation_turn SET published=0,refs='[]',facts='[]' WHERE task_id=?", (task_id,))
+        return
+    if system_failure:
+        # 失败说明由时间线按系统提示生成，避免后续学习把错误提示当作角色发言。
         text = ""
     elif not text:
         text = {"Waiting": "这项安排需要你确认后继续。", "NeedsReview": "这项工作需要重新审阅。",
-                "Uncertain": "执行结果需要人工核实。", "Failed": "这次请求未能完成，具体原因请查看执行详情。",
+                "Uncertain": "执行结果需要人工核实。",
                 "Cancelled": "已取消这次请求。"}.get(status, "")
     if not text and "memory_id" in data and status == "Completed":
         text = "已保存这条记忆。"
-    if not text and not planning_failed:
+    if not text and not system_failure:
         return
     if status == 'AwaitingInput':
         from .exchanges import question

@@ -13,7 +13,7 @@ from deskpal.config import ConfigError, load_config
 def test_defaults_use_current_directory_without_creating_storage(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = load_config(environ={})
-    assert config.llm.provider == "openai"
+    assert config.llm.provider == "deepseek"
     assert config.llm.execution_location == "cloud"
     assert config.llm.credential_mode == "system_vault"
     assert config.llm.is_cloud and not config.llm.ready
@@ -43,7 +43,7 @@ def test_environment_overrides_toml_for_all_public_settings(tmp_path):
     assert config.llm.model == "env-model"
     assert config.llm.base_url == "https://env.invalid/v1"
     assert config.llm.api_key_env == "TEST_KEY"
-    assert config.llm.api_key == "fake-unit-test-key"
+    assert not config.llm.ready and config.llm.api_key == ""
     assert config.llm.timeout_seconds == 3.5
     assert config.sandbox.workspace_dir == tmp_path / "env-workspace"
     assert config.sandbox.max_file_bytes == 15
@@ -83,7 +83,7 @@ def test_offline_does_not_read_key_variable():
 
 @pytest.mark.parametrize("selection", [
     {},
-    {"DESKPAL_LLM_PROVIDER": "openai", "DESKPAL_LLM_CREDENTIAL_MODE": "system_vault"},
+    {"DESKPAL_LLM_PROVIDER": "deepseek", "DESKPAL_LLM_CREDENTIAL_MODE": "system_vault"},
 ])
 def test_new_default_and_explicit_vault_do_not_read_environment_key(selection):
     class KeyReadForbidden(dict):
@@ -94,7 +94,7 @@ def test_new_default_and_explicit_vault_do_not_read_environment_key(selection):
 
     env = KeyReadForbidden(selection, OPENAI_API_KEY="fake-environment-key")
     config = load_config(environ=env)
-    assert config.llm.provider == "openai"
+    assert config.llm.provider == "deepseek"
     assert config.llm.execution_location == "cloud"
     assert config.llm.credential_mode == "system_vault"
     assert config.llm.api_key == "" and not config.llm.ready
@@ -138,7 +138,7 @@ def test_incomplete_cloud_connection_remains_browsable_without_exposing_key(env)
     assert config.llm.provider == "openai" and config.llm.is_cloud
     assert config.llm.credential_mode == "environment"
     assert config.llm.model == env.get("DESKPAL_LLM_MODEL", "")
-    assert config.llm.api_key == env.get("OPENAI_API_KEY", "")
+    assert config.llm.api_key == ""
     assert not config.llm.ready
     assert "fake-test-key" not in repr(config)
     assert "fake-test-key" not in repr(config.llm)
@@ -213,7 +213,7 @@ def test_api_key_env_requires_identifier_and_error_does_not_expose_mistyped_valu
 
 def test_valid_deepseek_environment_name_reads_only_fake_key_and_hides_repr():
     secret = "fake-deepseek-test-secret"
-    config = load_config(environ={"DESKPAL_LLM_PROVIDER": "openai", "DESKPAL_LLM_MODEL": "fake-model",
+    config = load_config(environ={"DESKPAL_LLM_PROVIDER": "deepseek", "DESKPAL_LLM_MODEL": "deepseek-flash",
                                   "DESKPAL_LLM_API_KEY_ENV": "DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY": secret})
     assert config.llm.api_key_env == "DEEPSEEK_API_KEY"
     assert config.llm.api_key == secret
@@ -233,11 +233,11 @@ def isolated_process_environment(monkeypatch):
 def test_dotenv_without_config_path_uses_current_directory(tmp_path, monkeypatch, isolated_process_environment):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text(
-        'DESKPAL_LLM_PROVIDER=openai\nDESKPAL_LLM_MODEL="fake-中文-model"\n'
+        'DESKPAL_LLM_PROVIDER=deepseek\nDESKPAL_LLM_MODEL="deepseek-flash"\n'
         'DESKPAL_LLM_API_KEY_ENV=TEST_DOTENV_KEY\nTEST_DOTENV_KEY=fake-dotenv-secret\n'
         'DESKPAL_DATA_DIR=数据\n', encoding="utf-8")
     config = load_config()
-    assert config.llm.model == "fake-中文-model"
+    assert config.llm.model == "deepseek-flash"
     assert config.llm.api_key == "fake-dotenv-secret"
     assert config.storage.data_dir == tmp_path / "数据"
     assert "fake-dotenv-secret" not in repr(config)
@@ -253,17 +253,17 @@ def test_dotenv_uses_config_parent_with_process_then_dotenv_then_toml_priority(
     monkeypatch.chdir(current)
     (current / ".env").write_text("DESKPAL_LLM_MODEL=wrong-cwd-model\n", encoding="utf-8")
     path = settings / "config.toml"
-    path.write_text('[llm]\nprovider="openai"\nmodel="toml-model"\napi_key_env="TEST_DOTENV_KEY"\n'
+    path.write_text('[llm]\nprovider="deepseek"\nmodel="toml-model"\napi_key_env="TEST_DOTENV_KEY"\n'
                     'timeout_seconds=3.0\n[sandbox]\nworkspace_dir="toml-files"\n'
                     '[storage]\ndata_dir="toml-data"\n[agent]\nmax_tool_steps=4\n', encoding="utf-8")
     (settings / ".env").write_text(
         'DESKPAL_LLM_MODEL=dotenv-model\nTEST_DOTENV_KEY=fake-dotenv-secret\n'
         'DESKPAL_LLM_TIMEOUT_SECONDS=4.5\nDESKPAL_WORKSPACE_DIR=dotenv-files\n'
         'DESKPAL_MAX_TOOL_STEPS=6\n', encoding="utf-8")
-    isolated_process_environment.update({"DESKPAL_LLM_MODEL": "process-model", "DESKPAL_MAX_TOOL_STEPS": "7",
+    isolated_process_environment.update({"DESKPAL_LLM_MODEL": "deepseek-flash", "DESKPAL_MAX_TOOL_STEPS": "7",
                                          "TEST_DOTENV_KEY": "fake-process-secret"})
     config = load_config(path)
-    assert config.llm.model == "process-model"
+    assert config.llm.model == "deepseek-flash"
     assert config.llm.api_key == "fake-process-secret"
     assert config.agent.max_tool_steps == 7
     assert config.llm.timeout_seconds == 4.5
@@ -293,7 +293,7 @@ def test_dotenv_variable_syntax_is_literal_in_credentials(
     monkeypatch.chdir(tmp_path)
     isolated_process_environment["TEST_SOURCE_VALUE"] = "fake-process-secret"
     (tmp_path / ".env").write_text(
-        'DESKPAL_LLM_PROVIDER=openai\nDESKPAL_LLM_MODEL=fake-model\n'
+        'DESKPAL_LLM_PROVIDER=deepseek\nDESKPAL_LLM_MODEL=deepseek-flash\n'
         'DESKPAL_LLM_API_KEY_ENV=TEST_DOTENV_KEY\nTEST_SOURCE_VALUE=fake-file-secret\n'
         'TEST_DOTENV_KEY=${TEST_SOURCE_VALUE}\n', encoding="utf-8")
     config = load_config()
@@ -313,9 +313,9 @@ def test_explicit_environ_never_reads_dotenv_or_process(
 
     monkeypatch.setattr(config_module, "dotenv_values", forbidden_read)
     config = load_config(environ=explicit)
-    assert config.llm.provider == "openai"
+    assert config.llm.provider == "deepseek"
     assert not config.llm.ready
-    assert config.llm.model == explicit.get("DESKPAL_LLM_MODEL", "")
+    assert config.llm.model == explicit.get("DESKPAL_LLM_MODEL", "deepseek-flash")
     assert config.llm.api_key == ""
 
 
@@ -325,7 +325,7 @@ def test_dotenv_bare_entries_are_ignored_but_empty_values_remain_values(
     env_file = tmp_path / ".env"
     env_file.write_text("DESKPAL_LLM_PROVIDER\nDESKPAL_MAX_TOOL_STEPS\nBARE_TEST_KEY\n", encoding="utf-8")
     config = load_config()
-    assert config.llm.provider == "openai"
+    assert config.llm.provider == "deepseek"
     assert not config.llm.ready
     assert config.agent.max_tool_steps == 8
     env_file.write_text("DESKPAL_LLM_PROVIDER=\n", encoding="utf-8")
@@ -337,10 +337,10 @@ def test_empty_dotenv_credential_is_not_treated_as_configured(
         tmp_path, monkeypatch, isolated_process_environment):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text(
-        'DESKPAL_LLM_PROVIDER=openai\nDESKPAL_LLM_MODEL=fake-model\n'
+        'DESKPAL_LLM_PROVIDER=deepseek\nDESKPAL_LLM_MODEL=deepseek-flash\n'
         'DESKPAL_LLM_API_KEY_ENV=TEST_DOTENV_KEY\nTEST_DOTENV_KEY=\n', encoding="utf-8")
     config = load_config()
-    assert config.llm.model == "fake-model"
+    assert config.llm.model == "deepseek-flash"
     assert config.llm.api_key == ""
     assert config.llm.credential_source == "missing"
     assert not config.llm.ready
@@ -370,7 +370,7 @@ def test_missing_dotenv_uses_process_and_defaults_without_error(
     monkeypatch.chdir(tmp_path)
     isolated_process_environment["DESKPAL_LLM_MODEL"] = "process-model"
     config = load_config()
-    assert config.llm.provider == "openai"
+    assert config.llm.provider == "deepseek"
     assert not config.llm.ready
     assert config.llm.model == "process-model"
     assert config.storage.data_dir == tmp_path / "data"

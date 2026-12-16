@@ -156,7 +156,10 @@ class MaintenanceService:
 
     def _setup_status(self, status: dict[str, Any]) -> dict[str, Any]:
         """File validity, effective startup readiness and warnings are distinct."""
+        from deskpal.config import LLMConfig
+        from .setup import connection_summary
         result = dict(status)
+        result["connection"] = connection_summary(status, LLMConfig())
         result["can_start"] = False
         if result.get("config_exists") is not True or result.get("config_valid") is not True:
             return result
@@ -182,6 +185,7 @@ class MaintenanceService:
                 "model_cache_dir": str(settings.memory.model_cache_dir),
             }
             result["can_start"] = True
+            result["connection"] = connection_summary(status, settings.llm)
             result["llm_ready"] = settings.llm.ready
             result["configured"] = settings.llm.ready
             result["active_revision"] = None  # no production Application is active in maintenance
@@ -218,8 +222,10 @@ class MaintenanceService:
         if operation == "connection_test":
             if not _flag(parameters, "confirm"):
                 raise MaintenanceError("confirmation_required")
+            if self._provider_override == "offline":
+                raise MaintenanceError("credential_missing")
             from .setup import SetupService
-            from deskpal.llm.providers import OpenAILLMProvider
+            from deskpal.llm.providers import verify_connection
             from deskpal.memory.cache_lock import CacheLease, CacheLeaseError
             try:
                 with CacheLease(self.config_path.parent / ("." + self.config_path.name + ".setup"), exclusive=True):
@@ -231,8 +237,7 @@ class MaintenanceService:
                         raise MaintenanceError("credential_missing")
                     with self._ownership(settings.storage.data_dir):
                         # Fixed public text only: no tools, memory, persona or conversation.
-                        reply = OpenAILLMProvider(settings.llm, max_output_tokens=32).generate("Reply with the word OK.")
-                        if not reply.strip():
+                        if not verify_connection(settings.llm):
                             raise MaintenanceError("connection_failed")
             except LLMError:
                 raise MaintenanceError("connection_failed") from None
