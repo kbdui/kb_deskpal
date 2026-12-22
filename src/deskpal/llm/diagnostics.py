@@ -19,7 +19,7 @@ CODES = frozenset({'provider_error', 'timeout', 'network', 'rate_limit', 'http_t
 # 仅记录协议字段名和固定类别；未知字段统一为 unknown，不写任意模型文本。
 FIELD_NAMES = frozenset(('memories reviews habits emotion summary followups history_query content reason uncertainty '
     'sources destination claim_type quote subject review_after valid_from valid_to id revision decision target temporal '
-    'buffer_id explicit description_intensity reason_sources time_scope expires_at archive_after half_life_seconds goal due_at mode '
+    'self_model basis_id category resolved buffer_id explicit description_intensity reason_sources time_scope expires_at archive_after half_life_seconds goal due_at mode '
     'progress decisions open_questions dialogue_context status original_source_key source_refs type action confidence '
     'speaker_id speaker_name speaker_kind channel reply organize_memory memory_requests management request targets context tool_calls call_id name arguments response unknown').split())
 ENUMS = {
@@ -34,7 +34,7 @@ ENUMS = {
     'processing_actual_type': {'object', 'array', 'string', 'number', 'boolean', 'null', 'other'},
     'processing_decision': {'retain', 'adopt', 'update', 'archive', 'merge', 'forget', 'unknown'},
     'learning_kind': {'turn', 'review'},
-    'planning_outcome': {'valid', 'invalid', 'corrected', 'provider_failure'},
+    'planning_outcome': {'valid', 'invalid', 'corrected', 'provider_failure', 'expand_catalog'},
     'planning_path': {'initial', 'after_results', 'general_correction', 'finish_correction'},
     'planning_web_result': {'not_returned', 'completed', 'failed'},
     'processing_output_shape': {'empty', 'non_json_text', 'text_before_object', 'trailing_data',

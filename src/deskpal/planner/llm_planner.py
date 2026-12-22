@@ -72,6 +72,21 @@ CONTEXT_TOOL = ToolSpec('turn_context', '首次决策附带交流理解或补查
         'retrieval': {'type': ['object', 'null']}}, 'required': ['entries'], 'additionalProperties': False},
     PermissionLevel.AUTOMATIC)
 
+_DETAILS = 'load_tool_details'
+_COMMON = frozenset({CONTEXT_TOOL.name, 'memory_search', 'time', 'calendar_list', 'attention_list'})
+
+
+def _catalog(specs: tuple[ToolSpec, ...]) -> tuple[tuple[ToolSpec, ...], frozenset[str]]:
+    """只索引本次宿主提供的工具。目录请求不进入操作队列，不产生操作回执。"""
+    hidden = tuple(spec.name for spec in specs if spec.name not in _COMMON)
+    if len(hidden) < 20 or _DETAILS in hidden:
+        return specs, frozenset()
+    lookup = ToolSpec(_DETAILS, '获取其余能力的完整参数，单独调用，不执行实际操作。目录：' + '、'.join(hidden),
+                      {'type': 'object', 'properties': {}, 'additionalProperties': False})
+    common = tuple(spec for spec in specs if spec.name in _COMMON)
+    return (*common, lookup), frozenset(hidden)
+
+
 _PUBLIC_LOOKUP = re.compile(r'联网|(?:网上|网络|网页|官网|网站|互联网|公开新闻).{0,12}(?:查|搜|找|核实|热点)'
                             r'|(?:查|搜|找|核实).{0,20}(?:网上|网页|官网|网站|互联网|最新新闻)'
                             r'|(?:search|look up|check).{0,32}(?:the web|online|official website)', re.I | re.S)
@@ -161,7 +176,8 @@ class LLMPlanner:
     def _plan(self, request: str, *, memories: Sequence[MemoryRecord],
               tools: Sequence[ToolSpec], references: Sequence[Mapping[str, object]],
               provider: LLMProvider, repair_allowed: bool = True, repair_error: PlanningOutputError | None = None,
-              finish_only: bool = False, web_allowed: bool = True, local_continuation: bool = False) -> Plan:
+              finish_only: bool = False, web_allowed: bool = True, local_continuation: bool = False,
+              expanded: bool = False) -> Plan:
         if not isinstance(request, str) or not request.strip():
             raise ValueError("Request must be a non-empty string")
         background: list[Any] = []
@@ -203,6 +219,9 @@ class LLMPlanner:
             references = _ending_references(references)
         if local_continuation:
             specs = ()
+        hidden: frozenset[str] = frozenset()
+        if initial and use_web and origin == 'user' and not expanded:
+            specs, hidden = _catalog(specs)
         system = _instruction(origin=origin, initial=initial, observation=observation, max_steps=max_steps,
                               has_tools=bool(specs), repair_error=repair_error, finish_only=finish_only,
                               has_unorganized=any(item.get('kind') == 'unorganized_materials' for item in references))
@@ -240,11 +259,18 @@ class LLMPlanner:
         if any(item.get('kind') == 'context_clock' for item in references):
             system = system.replace('[DECISION]', TIME_CONTEXT_INSTRUCTION + '\n[DECISION]', 1)
             references = tuple(clock_view(item) if item.get('kind') == 'context_clock' else item for item in references)
+        if hidden:
+            system += ('\n本轮只列常用工具参数。需要目录里的能力时，先单独调用 load_tool_details，'
+                       '下一次将提供完整定义。无需工具时只提交一个 JSON 对象，含 action、reply、organize_memory。')
         messages = [ChatMessage("system", system)]
         final_input = request
         if use_web and local_continuation:
             final_input += ('\n\n[Deskpal 输出格式] 完成后按系统约定提交一个完整 JSON 对象。'
                             '把自然语言正文和来源写进 reply；必须给出 action 和 organize_memory。')
+        elif origin == 'user' and specs and (hidden or expanded or repair_error is not None):
+            final_input += ('\n\n[Deskpal 输出格式] 如需调用工具，使用原生函数调用。否则只输出 JSON 对象，'
+                            '将面向用户的完整原话写进 reply。示例 {"action":"answer","reply":"…","organize_memory":false}。'
+                            '是否整理按实际内容判断，明确记忆请求另附 memory_requests。')
         available = MESSAGE_BYTES - len(system.encode()) - len(final_input.encode()) - 96
         if references:
             encoded = fit_references(references_view(references), min(REFERENCE_BYTES, available))
@@ -278,7 +304,22 @@ class LLMPlanner:
                     annotate({**call_details, **values})
                 except Exception:
                     pass  # 诊断不可用不能导致重发模型或更改决策。
+
+        names = set()
+        if isinstance(response, LLMResponse) and isinstance(response.tool_calls, (tuple, list)):
+            names = {call.name for call in response.tool_calls if isinstance(getattr(call, 'name', None), str)}
+        if hidden and (_DETAILS in names or names & hidden):
+            # 整批建议均未执行，保留已发生的联网观察，避免重复搜索。
+            diagnostic(dict(planning_outcome='expand_catalog'))
+            if (search := response.web_search) is not None:
+                result = {'tool_name': search.tool_name, 'success': search.success, 'call_id': search.call_id,
+                          'output': search.output, 'error': search.error}
+                references = (*references, {'kind': 'server_web_observations', 'results': [result]})
+            return self._plan(request, memories=memories, tools=tools, references=references,
+                              provider=provider, repair_allowed=repair_allowed, web_allowed=False, expanded=True)
         try:
+            if _DETAILS in names and not any(spec.name == _DETAILS for spec in specs):
+                raise PlanningOutputError('tool_calls', 'invalid_tool')
             if (finish_only or local_continuation) and isinstance(response, LLMResponse) and response.tool_calls:
                 raise PlanningOutputError('tool_calls', 'invalid_tool')
             plan, normalized = parse(response, initial=initial, origin=origin, max_steps=max_steps,
