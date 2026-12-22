@@ -1110,6 +1110,8 @@ class ApplicationService:
                 return
             self._shutdown_started = True
             self._closing = True
+            if self.tools.text_broker is not None:
+                self.tools.text_broker.stop()
             self._rule_stop.set()
             self.plugins.dispatch('stop')
             self._reminder_pump.stop()

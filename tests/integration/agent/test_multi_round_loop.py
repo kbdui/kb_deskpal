@@ -318,6 +318,45 @@ def test_workspace_auto_edit_does_not_grant_other_tools_or_mobile_tasks(app_mode
     assert (root / "new.txt").read_text(encoding="utf-8") == "proactive update"
 
 
+@pytest.mark.parametrize("stop", ["cancel", "shutdown"])
+def test_interrupt_sandbox_before_file_publication(app_model, monkeypatch, tmp_path, stop):
+    from deskpal.sandbox import process
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows jobs")
+    import win32process
+    app, model, _ = app_model
+    original = model.chat
+    def chat(messages, *, tools=()):
+        if messages[0].content.startswith("[PLANNING]"):
+            return LLMResponse("", (ToolCall("write_text", {
+                "path": "unchanged.txt", "text": "new", "overwrite": True,
+            }, "write"),))
+        return original(messages, tools=tools)
+
+    model.chat = chat
+    target = app.core.workspace_dir / "unchanged.txt"
+    target.write_bytes(b"prior")
+    standin = tmp_path / "wait.py"
+    standin.write_text("import time; time.sleep(20)")
+    monkeypatch.setattr(process, "_WORKER", standin)
+    started = Event()
+    resume = win32process.ResumeThread
+    def watch(thread):
+        result = resume(thread)
+        started.set()
+        return result
+    monkeypatch.setattr(win32process, "ResumeThread", watch)
+    task = app.submit("合成写入", authorized_tools=("write_text",))
+    assert started.wait(5)
+    if stop == "shutdown":
+        assert app.close(timeout=4)
+    else:
+        app.cancel_task(task.id)
+        assert app.wait(task.id, timeout=4).status == TaskStatus.CANCELLED
+    assert target.read_bytes() == b"prior"
+
+
 def test_confirmed_workspace_file_is_attached_to_its_reply(app_model, monkeypatch):
     app, model, _ = app_model
     original = model.chat

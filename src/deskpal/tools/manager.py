@@ -7,7 +7,8 @@ from typing import Any, Mapping
 from deskpal.execution_log import ExecutionLog, NullExecutionLog
 from deskpal.companion.errors import CompanionRevisionConflict, CompanionValidationError
 from deskpal.plugins.manifest import FILES, GENERAL, PluginManifest
-from deskpal.sandbox.errors import PathViolation, PermissionDenied, ToolNotFound
+from deskpal.sandbox.errors import IsolationError, PathViolation, PermissionDenied, ToolNotFound
+from deskpal.sandbox.text import TextBroker
 from deskpal.sandbox.workspace import WorkspaceSandbox
 
 from ._schema import ArgumentError, freeze_json, snapshot_json, thaw_json, validate_arguments, validate_schema
@@ -30,6 +31,8 @@ def _copy_spec(spec: ToolSpec) -> ToolSpec:
 
 def _execution_error(exc: Exception) -> str:
     """Expose business categories, never arbitrary plugin exception text."""
+    if isinstance(exc, IsolationError):
+        return str(exc)
     if isinstance(exc, CompanionRevisionConflict):
         return "角色状态版本已变化，本次未修改；请先 role_read，使用最外层 revision 重新判断。"
     if isinstance(exc, CompanionValidationError):
@@ -58,8 +61,10 @@ def _execution_error(exc: Exception) -> str:
 class BuiltinToolManager:
     """Execute trusted tools only; registration metadata is immutable internally."""
 
-    def __init__(self, sandbox: WorkspaceSandbox, *, execution_log: ExecutionLog | None = None) -> None:
+    def __init__(self, sandbox: WorkspaceSandbox, *, execution_log: ExecutionLog | None = None,
+                 text_broker: TextBroker | None = None) -> None:
         self._sandbox = sandbox
+        self.text_broker = text_broker
         self._log = execution_log if execution_log is not None else NullExecutionLog()
         self._tools: dict[str, _Registered] = {}
         self._plugins: dict[str, PluginManifest] = {}
@@ -130,7 +135,7 @@ class BuiltinToolManager:
             raise ValueError("One or more builtin tools are already registered")
         self.register_plugin_tool(GENERAL, EchoTool())
         self.register_plugin_tool(GENERAL, TimeTool())
-        self.register_plugin_tool(FILES, ReadTextTool(self._sandbox))
+        self.register_plugin_tool(FILES, ReadTextTool(self._sandbox, self.text_broker))
         self.register_plugin_tool(FILES, WriteTextTool(self._sandbox))
 
     def list_tools(self) -> tuple[ToolSpec, ...]:
@@ -201,7 +206,13 @@ class BuiltinToolManager:
         self._log.record("tool_started", context.task_id,
                          {"tool_name": entry.spec.name, "call_id": call.call_id, "arguments": snapshot_json(arguments)})
         try:
-            result = entry.tool.execute(arguments, replace(context, call_id=call.call_id))
+            if self.text_broker is not None and type(entry.tool) is WriteTextTool:
+                frozen_call = ToolCall(call.name, arguments, call.call_id)
+                output = self.text_broker.write(context.task_id, arguments,
+                                                lambda: self._permission(entry, frozen_call, context))
+                result = ToolResult(True, output=output)
+            else:
+                result = entry.tool.execute(arguments, replace(context, call_id=call.call_id))
             if not isinstance(result, ToolResult) or type(result.success) is not bool:
                 raise ArgumentError("Tool returned an invalid result")
             if result.outcome not in {"known", "unknown"}:

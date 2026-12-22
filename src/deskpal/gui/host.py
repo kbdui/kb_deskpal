@@ -31,8 +31,10 @@ class DesktopHost(QObject):
         super().__init__(parent)
         self.preferences = preferences if preferences is not None else GuiPreferences()
         self.bridge = ApplicationBridge(factory, parent=self)
+        local = (Path.cwd() if QApplication.applicationName() == "Deskpal Explore" else
+                 Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)))
         self.bridge.configure_mobile(
-            Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / "mobile" / "access.sqlite3",
+            local / "mobile" / "access.sqlite3",
             {"user": self.preferences.user_display_name, "assistant": self.preferences.character_display_name})
         self.window = StudioWindow(self.bridge, self.preferences)
         self.window.defer_closed = True

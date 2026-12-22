@@ -5,6 +5,7 @@ from typing import Any, Mapping
 
 from deskpal.llm.budget import page
 from deskpal.sandbox.workspace import WorkspaceSandbox
+from deskpal.sandbox.text import TextBroker
 
 from .models import PermissionLevel, ToolContext, ToolResult, ToolSpec
 
@@ -33,8 +34,9 @@ class TimeTool:
 
 
 class ReadTextTool:
-    def __init__(self, sandbox: WorkspaceSandbox) -> None:
+    def __init__(self, sandbox: WorkspaceSandbox, broker: TextBroker | None = None) -> None:
         self._sandbox = sandbox
+        self._broker = broker
 
     @property
     def spec(self) -> ToolSpec:
@@ -55,14 +57,16 @@ class ReadTextTool:
             def read(path: str) -> dict:
                 try:
                     options = dict(arguments, path=path, additional_paths=[], limit=min(arguments.get('limit', 2000), 4000))
-                    return dict(path=path, success=True, output=self._read(options))
+                    return dict(path=path, success=True, output=self._read(options, context))
                 except (ValueError, OSError, PathViolation):
                     return dict(path=path, success=False, error='文件不可读取，请核对路径、大小和编码。')
             with ThreadPoolExecutor(max_workers=3, thread_name_prefix='deskpal-read') as pool:
                 return ToolResult(True, output=dict(items=list(pool.map(read, paths))))
-        return ToolResult(True, output=self._read(arguments))
+        return ToolResult(True, output=self._read(arguments, context))
 
-    def _read(self, arguments: Mapping[str, Any]) -> Any:
+    def _read(self, arguments: Mapping[str, Any], context: ToolContext) -> Any:
+        if self._broker is not None:
+            return self._broker.read(context.task_id, arguments)
         text = self._sandbox.read_text(arguments["path"])
         if len(text) <= 4000 and len(arguments) == 1:
             return text

@@ -3,6 +3,7 @@
 import re
 import os
 import tempfile
+from collections.abc import Callable
 import stat
 from pathlib import Path, PureWindowsPath
 
@@ -97,7 +98,7 @@ class WorkspaceSandbox:
                     raise FileNotFoundError("Workspace file does not exist") from None
             else:
                 correct_kind = stat.S_ISDIR(metadata.st_mode) if directory else stat.S_ISREG(metadata.st_mode)
-                if self._is_link(metadata) or not correct_kind:
+                if self._is_link(metadata) or not correct_kind or (not directory and metadata.st_nlink > 1):
                     raise PathViolation("Workspace target has an unsupported file type")
             return resolved
         except (RuntimeError, ValueError):
@@ -111,15 +112,22 @@ class WorkspaceSandbox:
         """An omitted path selects the root; supplied paths must be relative."""
         return self._resolve(self._root if path is None or path == "." else self._candidate(path), directory=True)
 
-    def read_bytes(self, path: str) -> bytes:
+    def read_bytes(self, path: str, *, broker_limit: int | None = None) -> bytes:
         target = self.resolve_path(path)
-        if target.stat().st_size > self._max_file_bytes:
+        limit = self._max_file_bytes if broker_limit is None else min(self._max_file_bytes, broker_limit)
+        expected = target.stat()
+        if expected.st_size > limit:
             raise ValueError("File exceeds the configured byte limit")
         if self.resolve_path(path) != target:
             raise PathViolation("File path changed during read")
         with target.open("rb") as stream:
-            data = stream.read(self._max_file_bytes + 1)
-        if len(data) > self._max_file_bytes:
+            if broker_limit is not None:
+                actual = os.fstat(stream.fileno())
+                if (not os.path.samestat(expected, actual) or actual.st_nlink != 1
+                        or not stat.S_ISREG(actual.st_mode) or self.resolve_path(path) != target):
+                    raise PathViolation("Workspace file changed while opening")
+            data = stream.read(limit + 1)
+        if len(data) > limit:
             raise ValueError("File exceeds the configured byte limit")
         return data
 
@@ -129,7 +137,8 @@ class WorkspaceSandbox:
     def write_text(self, path: str, text: str, *, overwrite: bool = False) -> dict[str, str | int]:
         return self.write_bytes(path, text.encode("utf-8"), overwrite=overwrite)
 
-    def write_bytes(self, path: str, data: bytes, *, overwrite: bool = False) -> dict[str, str | int]:
+    def write_bytes(self, path: str, data: bytes, *, overwrite: bool = False,
+                    before_publish: Callable[[], None] | None = None) -> dict[str, str | int]:
         """Stage bytes before publishing; failures preserve any prior file.
 
         Empty parent directories may remain if a later filesystem operation fails.
@@ -152,10 +161,16 @@ class WorkspaceSandbox:
                 written = stream.write(data)
                 if written != len(data):
                     raise OSError("Incomplete file write")
+            if before_publish is not None:
+                before_publish()
             if self.resolve_path(path, for_write=True) != target:
                 raise PathViolation("File path changed during write")
             if overwrite:
                 temporary.replace(target)
+            elif before_publish is not None and os.name == "nt":
+                # Windows rename refuses an existing destination. No intermediate
+                # second hard link to a published file remains if the host exits.
+                temporary.rename(target)
             else:
                 # Atomic no-clobber publication; unsupported hardlinks fail closed.
                 os.link(temporary, target)

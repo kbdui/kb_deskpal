@@ -1,6 +1,8 @@
 # Deskpal
 
-面向 Windows 的角色聊天与桌宠 Agent，提供 Qt 图形界面和命令行。需要 Python 3.11 或更高版本。当前版本为 `v0.12.0`。
+当前为 **explore 实验分支**，版本为 `0.14.0.dev0`。请使用本目录的 `Deskpal.cmd` 启动，详见[独立环境和第一期文本沙箱](docs/developer-guide/explore-sandbox.md)。下文通用命令行示例不提供实验版 GUI 的数据隔离。
+
+面向 Windows 的角色聊天与桌宠 Agent，提供 Qt 图形界面和命令行。需要 Python 3.11 或更高版本。
 
 截至 2026-10-30，人格、记忆与多轮执行重构 **Phase 01–05 已实现并完成各阶段定向隔离验证，Phase 06 整体验收待进行**。真实模型效果、原生桌面操作与完整回归不能由阶段通过数替代。当前全量测试基线及整理后的结果见[整理记录](docs/maintenance/2026-10-30-repository-cleanup.md)。
 

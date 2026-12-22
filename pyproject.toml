@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deskpal"
-version = "0.12.0"
+version = "0.14.0.dev0"
 description = "Local-first personal agent backend"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["python-dotenv>=1.0", "tzdata; sys_platform == 'win32'"]
+dependencies = ["python-dotenv>=1.0", "tzdata; sys_platform == 'win32'", "pywin32==312; sys_platform == 'win32'", "wasmtime==51.0.0; sys_platform == 'win32'"]
 
 [project.scripts]
 deskpal = "deskpal.application.cli:main"
@@ -28,6 +28,7 @@ gui-dev = ["pytest-qt>=4.5,<4.6", "PySide6-Fluent-Widgets==1.11.3", "PySideSix-F
 where = ["src"]
 
 [tool.setuptools.package-data]
+"deskpal.sandbox" = ["*.wasm"]
 "deskpal.gui" = ["assets/*.ico", "assets/pet/*.png", "assets/pet/*.json", "assets/pet/*.md", "assets/avatars/*.png", "qml/*.qml", "qml/qmldir"]
 "deskpal.mobile" = ["assets/*.html", "assets/*.css", "assets/*.js"]
 "deskpal.presentation" = ["assets/*.css", "assets/*.js", "assets/*.LICENSE"]

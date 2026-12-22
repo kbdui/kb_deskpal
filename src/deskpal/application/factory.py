@@ -1,6 +1,7 @@
 """Composition root: concrete adapters and resource ownership live here."""
 
 from contextlib import ExitStack
+import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -113,7 +114,19 @@ def _create_core(config: AppConfig | None = None, *, planner: Planner | None = N
         resources.callback(scheduling.close)
         if scheduling_ready is not None:
             scheduling_ready(scheduling)
-        tools = BuiltinToolManager(sandbox, execution_log=execution_log)
+        task_manager = tasks if tasks is not None else InMemoryTaskManager()
+        broker = None
+        if sys.platform == "win32":
+            from deskpal.sandbox.text import TextBroker
+            from deskpal.tasks.models import TaskStatus
+
+            def cancelled(identity: str) -> bool:
+                task = task_manager.get(identity)
+                return task is not None and (task.cancel_requested or task.status == TaskStatus.CANCELLED)
+
+            broker = TextBroker(sandbox, cancelled)
+            resources.callback(broker.stop)
+        tools = BuiltinToolManager(sandbox, execution_log=execution_log, text_broker=broker)
         tools.register_builtin()
         for tool in (*calendar_tools(scheduling), *timer_tools(scheduling)):
             tools.register_plugin_tool(SCHEDULE, tool)
@@ -126,7 +139,7 @@ def _create_core(config: AppConfig | None = None, *, planner: Planner | None = N
         scheduling.start()
         owned = resources
         agent = AgentCore(llm=llm, planner=selected_planner,
-                         tasks=tasks if tasks is not None else InMemoryTaskManager(), memory=memory,
+                         tasks=task_manager, memory=memory,
                          tools=tools, workspace_dir=sandbox.workspace_dir,
                          max_tool_steps=settings.agent.max_tool_steps, execution_log=execution_log,
                          on_close=lambda: owned.close(), memory_runtime=memory,

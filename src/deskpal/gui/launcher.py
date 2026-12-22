@@ -67,7 +67,9 @@ class DesktopLauncher(QObject):
         configure_workspace = getattr(self.host.bridge, "configure_workspace", None)
         if configure_workspace is not None:
             configure_workspace(self.config_path)
-        if sys.platform == "win32" and hasattr(self.host.window, "startup_registration"):
+        if QApplication.applicationName() == "Deskpal Explore":
+            self.host.window.setWindowTitle("Deskpal · Explore")
+        elif sys.platform == "win32" and hasattr(self.host.window, "startup_registration"):
             self.host.window.startup_registration = StartupRegistration(
                 self.config_path, offline=self._maintenance_provider_override == "offline")
         self.host.finished.connect(self._host_finished)

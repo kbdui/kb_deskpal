@@ -9,3 +9,7 @@ class PathViolation(PermissionError):
 class ToolNotFound(LookupError):
     """No trusted tool with this name is registered."""
 
+
+class IsolationError(RuntimeError):
+    """Fixed user-facing failure before publication. Never retry in-process."""
+
