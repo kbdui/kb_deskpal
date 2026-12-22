@@ -11,7 +11,7 @@ from deskpal.tools.models import PermissionLevel, ToolContext, ToolResult
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.plugins.execution import ChannelDenied
 
-READ_ONLY_TOOLS = frozenset({"time", "echo", "read_text", "document_search", "document_classify",
+READ_ONLY_TOOLS = frozenset({"time", "echo", "read_text", "run_python", "document_search", "document_classify",
     "calendar_list", "calendar_events", "timer_list", "timer_events", "memory_search", "role_read", "task_list",
     "notification_status", "attention_list", "tool_result_page", "topic_list"})
 

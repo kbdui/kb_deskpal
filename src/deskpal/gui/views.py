@@ -14,6 +14,7 @@ from .display_text import friendly_time
 
 MEMORY_TOOL_NAMES = {
     "echo": "回显文本", "time": "当前时间", "read_text": "读取文本",
+    "run_python": "受限 Python 计算", "python_to_file": "用 Python 生成文件",
     "write_text": "写入文本", "calendar_create": "创建日程",
     "calendar_list": "查看日程", "calendar_update": "更新日程",
     "calendar_delete": "删除日程", "calendar_events": "查看日程提醒记录",

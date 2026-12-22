@@ -22,7 +22,7 @@ class TextBroker:
     def stop(self) -> None:
         self._stop.set()
 
-    def _check(self, task: str) -> None:
+    def check_active(self, task: str) -> None:
         if self._stop.is_set() or self.cancelled(task):
             raise IsolationError("任务已停止，未提交本次文件操作。")
 
@@ -31,7 +31,7 @@ class TextBroker:
         if not 0 <= offset < _NONE or not 1 <= limit <= 8000 or len(query) > 256:
             raise ValueError("Invalid page")
         request = _HEADER.pack(op, len(data), len(encoded), offset, limit, len(query))
-        result = process.execute(request + data + encoded, lambda: self._check(task))
+        result = process.execute(request + data + encoded, lambda: self.check_active(task))
         if len(result) < _HEADER.size:
             raise IsolationError("文件处理结果不完整。")
         code, total, start, match, lo, hi = _HEADER.unpack_from(result)
@@ -45,7 +45,7 @@ class TextBroker:
         return total, start, match, lo, hi, payload
 
     def read(self, task: str, args: Mapping[str, Any]):
-        self._check(task)
+        self.check_active(task)
         data = self.workspace.read_bytes(args["path"], broker_limit=_CAP)
         query = args.get("query", "")
         offset = args.get("offset", 0)
@@ -69,7 +69,7 @@ class TextBroker:
         return result
 
     def write(self, task: str, args: Mapping[str, Any], authorize: Callable[[], None]):
-        self._check(task)
+        self.check_active(task)
         path, text = args["path"], args["text"]
         self.workspace.resolve_path(path, for_write=True)
         if len(text) > min(self.workspace.max_file_bytes, _CAP):
@@ -80,7 +80,7 @@ class TextBroker:
 
         def before_publish():
             authorize()
-            self._check(task)
+            self.check_active(task)
 
         # Worker exits and the job is reaped before any mutation begins.
         before_publish()

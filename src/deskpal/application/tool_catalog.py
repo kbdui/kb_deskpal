@@ -42,6 +42,8 @@ _DISPLAY = {
     "time": ("当前时间", "general", "读取当前 UTC 时间"),
     "deepseek_web_search": ("联网搜索", "general", "DeepSeek 模型内完成的公开网页搜索"),
     "read_text": ("读取文本", "files", "读取工作区 UTF-8 文件"),
+    "run_python": ("受限 Python 计算", "files", "独立执行计算或分析指定文本，只返回打印结果"),
+    "python_to_file": ("用 Python 生成文件", "files", "将打印结果保存为新的工作区文本文件，不覆盖已有文件"),
     "write_text": ("写入文本", "files", "在工作区创建或明确覆盖文本文件"),
     "document_search": ("查找文件", "files", "按文件名查找工作区文件"),
     "document_classify": ("文件分类", "files", "按扩展名查看文件类别，不移动文件"),
@@ -60,6 +62,7 @@ _DISPLAY = {
     "timer_events": ("查看计时器到期记录", "schedule", "只读查询持久到期记录"),
 }
 _LABELS = {'task_id':'任务', 'kind':'范围', 'paused':'是否暂停', 'until_at':'恢复时间', 'reason':'理由与取消条件', 'due_at':'检查时间', 'goal':'关注事项', "path": "文件路径", "source": "源文件", "destination": "目标文件", "text": "文本内容",
+    "code": "Python 代码", "input_path": "输入文件", "stdout": "打印结果",
     "overwrite": "覆盖已有文件", "id": "对象 ID", "title": "标题", "label": "提醒名称",
     "duration_seconds": "计时秒数", "start_at": "开始时间", "end_at": "结束时间", "reminder_at": "提醒时间",
     "timezone": "时区", "query": "查找内容", "limit": "数量上限", "monitor": "显示器编号",

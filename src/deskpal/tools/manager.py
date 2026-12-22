@@ -15,6 +15,7 @@ from ._schema import ArgumentError, freeze_json, snapshot_json, thaw_json, valid
 from .builtin import EchoTool, ReadTextTool, TimeTool, WriteTextTool
 from .models import PermissionLevel, ToolCall, ToolContext, ToolResult, ToolSpec
 from .ports import Tool
+from .python import PythonTool
 
 
 @dataclass(frozen=True)
@@ -129,14 +130,20 @@ class BuiltinToolManager:
         self._tools[spec.name] = _Registered(tool, spec, plugin_id)
 
     def register_builtin(self) -> None:
-        """Register echo, time, read_text and write_text on this sandbox."""
+        """Only expose restricted Python when the Windows broker is installed."""
         # Check all names before mutation so a second call cannot partly register.
-        if any(name in self._tools for name in ("echo", "time", "read_text", "write_text")):
+        names = {"echo", "time", "read_text", "write_text"}
+        if self.text_broker is not None:
+            names.update(("run_python", "python_to_file"))
+        if names.intersection(self._tools):
             raise ValueError("One or more builtin tools are already registered")
         self.register_plugin_tool(GENERAL, EchoTool())
         self.register_plugin_tool(GENERAL, TimeTool())
         self.register_plugin_tool(FILES, ReadTextTool(self._sandbox, self.text_broker))
         self.register_plugin_tool(FILES, WriteTextTool(self._sandbox))
+        if self.text_broker is not None:
+            self.register_plugin_tool(FILES, PythonTool(self.text_broker))
+            self.register_plugin_tool(FILES, PythonTool(self.text_broker, publish_check=self.check_permission))
 
     def list_tools(self) -> tuple[ToolSpec, ...]:
         return tuple(_copy_spec(entry.spec) for entry in self._tools.values())

@@ -396,6 +396,56 @@ def test_confirmed_workspace_file_is_attached_to_its_reply(app_model, monkeypatc
     assert 'unavailable' in app.workspace_attachment_path(*args)
 
 
+@pytest.mark.parametrize("auto,desktop", [(False, True), (True, True), (True, False)])
+def test_python_report_authorization_and_attachment(app_model, auto, desktop):
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows jobs")
+    app, model, _ = app_model
+    original = model.chat
+    path = "reports/summary.md"
+    code = "print('# 合计', sum(int(s) for s in input_text.split()))"
+    (app.core.workspace_dir / "numbers.txt").write_bytes(b"20 25 28")
+
+    def chat(messages, *, tools=()):
+        if messages[0].content.startswith("[PLANNING]"):
+            model.rounds += 1
+            if model.rounds == 1:
+                assert "[PYTHON]" in messages[0].content
+                return LLMResponse("", (ToolCall("run_python", {
+                    "code": code, "input_path": "numbers.txt"}, "calculate"),))
+            if model.rounds == 2:
+                assert any("73" in msg.content for msg in messages)
+                return LLMResponse("", (ToolCall("python_to_file", {
+                    "code": code, "input_path": "numbers.txt", "path": path}, "save"),))
+            return LLMResponse("已生成报告。")
+        return original(messages, tools=tools)
+
+    model.chat = chat
+    if auto:
+        app.set_workspace_edit(True, 0)
+    conversation = app.conversation_ensure_default()
+    task = app.submit("计算并保存测试报告", conversation_id=conversation["id"],
+                      expected_context_epoch=conversation["context_epoch"], desktop_user=desktop)
+    result = app.wait(task.id, timeout=15)
+    target = app.core.workspace_dir / path
+    if not (auto and desktop):
+        assert result.status == TaskStatus.WAITING, result
+        review = app.task_review(task.id)
+        assert review["missing_permissions"]["ordinary_tools"] == ["python_to_file"]
+        assert review["steps"][0]["arguments"]["path"] == path
+        assert not target.exists()
+        app.enqueue_confirmation(task.id, authorized_tools=["python_to_file"], plan_hash=review["plan_hash"])
+        result = app.wait(task.id, timeout=15)
+    assert result.status == TaskStatus.COMPLETED, result
+    assert [r.success for r in result.tool_results] == [True, True]
+    assert target.read_bytes() == "# 合计 73\n".encode()
+    timeline = app.conversation_timeline(conversation["id"])["items"]
+    reply = next(item for item in timeline if item["kind"] == "assistant_message")
+    attachment, = reply["attachments"]
+    assert attachment["path"] == path and attachment["openable"]
+
+
 def test_each_new_permission_group_requires_new_confirmation(app_model):
     app, model, probe = app_model
     dangerous = Probe()

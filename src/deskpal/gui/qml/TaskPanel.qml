@@ -31,7 +31,13 @@ Panel {
         ColumnLayout {
             required property var modelData
             Caption { font.bold:true; text:(modelData.display_name||modelData.tool_name)+(modelData.tool_name==="role_update"?" · 将替换角色卡正文":"") }
-            Caption { text:Theme.describe(modelData.arguments); visible:!!text }
+            readonly property bool pythonFile:modelData.tool_name==="python_to_file"
+            Caption { text:pythonFile?"新建文件 · "+modelData.arguments.path:""; visible:!!text }
+            Caption { text:pythonFile&&modelData.arguments.input_path?"输入文件 · "+modelData.arguments.input_path:""; visible:!!text }
+            ToolButton {
+                visible:pythonFile; text:checked?"收起受限 Python 代码":"查看受限 Python 代码"; checkable:true; id:showCode
+            }
+            Caption { text:pythonFile?(showCode.checked?modelData.arguments.code:""):Theme.describe(modelData.arguments); visible:!!text }
         }
     }
     Repeater {

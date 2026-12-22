@@ -51,7 +51,7 @@ from .learning import FeedbackLearning
 from deskpal.memory.coordinator import MemoryCoordinator
 
 _DESKTOP_USER = "用户从桌面提交"
-_WORKSPACE_EDITS = frozenset({"write_text", "document_copy", "document_move", "document_delete"})
+_WORKSPACE_EDITS = frozenset({"write_text", "python_to_file", "document_copy", "document_move", "document_delete"})
 
 
 class ApplicationService:

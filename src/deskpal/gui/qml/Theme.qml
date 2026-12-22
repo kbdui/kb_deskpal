@@ -22,7 +22,8 @@ QtObject {
         }
         if(typeof obj!=="object") return String(obj)
         if(level>8) return desktop.details(obj)
-        let names={content:"内容",path:"路径",query:"查找",limit:"数量上限",title:"标题",name:"名称",reason:"原因",description:"说明",start_at:"开始",end_at:"结束",due_at:"时间",text:"正文",items:"结果",message:"消息",value:"值",success:"成功"}
+        let names={content:"内容",path:"路径",query:"查找",limit:"数量上限",title:"标题",name:"名称",reason:"原因",description:"说明",start_at:"开始",end_at:"结束",due_at:"时间",text:"正文",items:"结果",message:"消息",value:"值",success:"成功",
+                   input_path:"输入文件",code:"代码",stdout:"打印结果",bytes_written:"写入字节数"}
         if(Array.isArray(obj)) return obj.map((x,i)=>(i+1)+". "+describe(x,level+1)).join("\n")
         return Object.entries(obj).map(([k,v])=>(names[k]||k)+" · "+describe(v,level+1)).join("\n")
     }

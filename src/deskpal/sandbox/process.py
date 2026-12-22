@@ -1,4 +1,4 @@
-"""Windows supervisor for a fixed, trusted interpreter running an import-free Wasm guest."""
+"""Windows supervisor for the two fixed sandbox adapters. No guest argv or environment."""
 from collections.abc import Callable
 from importlib.util import find_spec
 import mmap
@@ -7,17 +7,18 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import BoundedSemaphore
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from .errors import IsolationError
 
 _WORKER = Path(__file__).with_name("_worker.py")
+_CODE_WORKER = Path(__file__).with_name("_code_worker.py")
 _SLOTS = BoundedSemaphore(3)
 MAX_FRAME = 4 * 1024 * 1024 + 2048
 
 
-def _configure_job(job):
+def _configure_job(job, *, code_job=False):
     import win32job as jobs
 
     kind = jobs.JobObjectExtendedLimitInformation
@@ -28,10 +29,17 @@ def _configure_job(job):
                     | jobs.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION),
         ActiveProcessLimit=1, PerProcessUserTimeLimit=3 * 10_000_000)
     limits["ProcessMemoryLimit"] = 192 << 20
+    if code_job:
+        # Exactly one trusted IPC adapter and one Monty runtime. Text jobs stay single-process.
+        basic = limits["BasicLimitInformation"]
+        basic["ActiveProcessLimit"] = 2
+        basic["LimitFlags"] |= jobs.JOB_OBJECT_LIMIT_JOB_MEMORY | jobs.JOB_OBJECT_LIMIT_JOB_TIME
+        basic["PerJobUserTimeLimit"] = 3 * 10_000_000
+        limits["JobMemoryLimit"] = 256 << 20
     jobs.SetInformationJobObject(job, kind, limits)
 
 
-def _run(channel, command, check: Callable[[], None], deadline: float):
+def _run(channel, command, check: Callable[[], None], deadline: float, *, code_job=False):
     import win32api
     import win32event
     import win32job
@@ -40,8 +48,12 @@ def _run(channel, command, check: Callable[[], None], deadline: float):
     # Start suspended. No ambient handles or parent environment are inherited.
     job = win32job.CreateJobObject(None, "")
     process = thread = None
+    assigned = False
     try:
-        _configure_job(job)
+        if code_job:
+            _configure_job(job, code_job=True)
+        else:
+            _configure_job(job)
         binary = str(Path(sys._base_executable).resolve())
         system = os.environ["SystemRoot"]
         process, thread, _, _ = win32process.CreateProcess(
@@ -51,6 +63,7 @@ def _run(channel, command, check: Callable[[], None], deadline: float):
              "PROCESSOR_ARCHITECTURE": os.environ["PROCESSOR_ARCHITECTURE"]},
             str(_WORKER.parent), win32process.STARTUPINFO())
         win32job.AssignProcessToJobObject(job, process)
+        assigned = True
         check()
         if win32process.ResumeThread(thread) != 1:
             raise IsolationError("无法启动隔离进程。")
@@ -58,7 +71,7 @@ def _run(channel, command, check: Callable[[], None], deadline: float):
             check()
             remaining = deadline - monotonic()
             if remaining <= 0:
-                raise IsolationError("隔离进程超时，已停止本次文件处理。")
+                raise IsolationError("隔离进程超时，已停止本次操作。")
             rc = win32event.WaitForSingleObject(process, min(50, max(1, int(remaining * 1000))))
             if rc == win32event.WAIT_OBJECT_0:
                 break
@@ -70,15 +83,22 @@ def _run(channel, command, check: Callable[[], None], deadline: float):
         return channel[:]
     finally:
         try:
-            if process is not None and win32event.WaitForSingleObject(process, 0) != win32event.WAIT_OBJECT_0:
-                # Also covers failure before assignment. Never resume an unassigned child.
-                try:
-                    win32api.TerminateProcess(process, 1)
-                except OSError:
-                    if win32event.WaitForSingleObject(process, 0) != win32event.WAIT_OBJECT_0:
-                        raise
-                if win32event.WaitForSingleObject(process, 1500) != win32event.WAIT_OBJECT_0:
-                    raise IsolationError("隔离进程回收未确认。")
+            if assigned:
+                # Job termination is asynchronous. Never terminate its adapter a second time.
+                kind = win32job.JobObjectBasicAccountingInformation
+                if win32job.QueryInformationJobObject(job, kind)["ActiveProcesses"]:
+                    win32job.TerminateJobObject(job, 1)
+                    until = monotonic() + 1.5
+                    while win32job.QueryInformationJobObject(job, kind)["ActiveProcesses"]:
+                        if monotonic() >= until:
+                            raise IsolationError("隔离进程组回收未确认。")
+                        sleep(0.01)
+            elif process is not None:
+                # Assignment failed; the unbound suspended adapter must never resume.
+                win32api.TerminateProcess(process, 1)
+            # Job accounting may reach zero before the process handle signals exit.
+            if process is not None and win32event.WaitForSingleObject(process, 1500) != win32event.WAIT_OBJECT_0:
+                raise IsolationError("隔离进程回收未确认。")
         finally:
             if thread is not None:
                 thread.Close()
@@ -87,7 +107,7 @@ def _run(channel, command, check: Callable[[], None], deadline: float):
             job.Close()
 
 
-def execute(frame: bytes, check: Callable[[], None], timeout: float = 6.0) -> bytes:
+def execute(frame: bytes, check: Callable[[], None], timeout: float = 6.0, *, code_job=False) -> bytes:
     if len(frame) > MAX_FRAME:
         raise IsolationError("输入超过隔离文件处理上限。")
     deadline = monotonic() + timeout
@@ -98,21 +118,31 @@ def execute(frame: bytes, check: Callable[[], None], timeout: float = 6.0) -> by
             raise IsolationError("隔离进程繁忙，请稍后重试。")
     try:
         check()
-        spec = find_spec("wasmtime")
+        spec = find_spec("pydantic_monty" if code_job else "wasmtime")
         if not spec or not spec.origin:
+            if code_job:
+                raise IsolationError("实验环境缺少 Monty，代码未执行。")
             raise IsolationError("实验环境缺少 Wasmtime，文件处理已停止。")
         site = Path(spec.origin).parent.parent
+        worker = _CODE_WORKER if code_job else _WORKER
+        if code_job:
+            runtime = Path(sys.prefix) / "Scripts" / "monty.exe"
+            if not runtime.is_file():
+                raise IsolationError("实验环境缺少 Monty 运行程序，代码未执行。")
         tag = "Local\\Deskpal-" + uuid4().hex
         with mmap.mmap(-1, len(frame) + 4, tagname=tag) as channel:
             channel.write(b"REQ1")
             channel.write(frame)
-            result = _run(channel, [str(_WORKER), str(site), tag, str(len(channel))], check, deadline)
+            args = [str(worker), str(site), tag, str(len(channel))]
+            if code_job:
+                args.append(str(runtime))
+            result = _run(channel, args, check, deadline, code_job=code_job)
             if result[:4] != b"RES1":
                 raise IsolationError("隔离进程未提交完整结果。")
             return result[4:]
     except IsolationError:
         raise
     except Exception as exc:
-        raise IsolationError("无法建立受限的 Windows 文件处理环境。") from exc
+        raise IsolationError("无法建立受限的 Windows 处理环境。") from exc
     finally:
         _SLOTS.release()
