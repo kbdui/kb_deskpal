@@ -32,6 +32,7 @@ _TOOL_NAMES = {
     "time": "当前时间", "read_text": "读取文本", "write_text": "写入文本",
     "run_python": "受限 Python 计算", "python_to_file": "用 Python 生成文件",
     "analyze_table": "分析表格", "plot_chart": "绘制图表",
+    "create_document": "生成文档",
     "document_search": "查找文件", "document_classify": "文件分类", "document_copy": "复制文件",
     "document_move": "移动文件", "document_delete": "删除文件", "screenshot_capture": "屏幕截图",
     "timer_create": "新建计时器", "timer_list": "查看计时器", "timer_cancel": "取消计时器",
@@ -81,7 +82,7 @@ def _output_detail(name: str, output: Any, *, reliable: bool) -> str:
                 and output.get("destination_created") is True and output.get("source_removed") is False):
             target, source = _filename(output.get("path")), _filename(output.get("source"))
             return f"目标文件{'“' + target + '”' if target else ''}已建立，源文件{'“' + source + '”' if source else ''}未移除；请核查两个位置。"
-        if isinstance(output, dict) and name in {"write_text", "python_to_file", "plot_chart", "document_copy", "screenshot_capture", "document_delete"}:
+        if isinstance(output, dict) and name in {"write_text", "python_to_file", "plot_chart", "create_document", "document_copy", "screenshot_capture", "document_delete"}:
             key = "bytes_deleted" if name == "document_delete" else "bytes_written"
             if type(output.get(key)) is int and output[key] >= 0:
                 target = _filename(output.get("path"))
@@ -111,7 +112,7 @@ def _output_detail(name: str, output: Any, *, reliable: bool) -> str:
         return detail + ("查询范围受限，结果未覆盖全部文件。" if output.get("truncated") is True else "")
     target = _filename(output.get("path"))
     if target:
-        if name in {"write_text", "python_to_file", "plot_chart", "document_copy"} and type(output.get("bytes_written")) is int and output["bytes_written"] >= 0:
+        if name in {"write_text", "python_to_file", "plot_chart", "create_document", "document_copy"} and type(output.get("bytes_written")) is int and output["bytes_written"] >= 0:
             if name == "document_copy":
                 source = _filename(output.get("source"))
                 return f"已把文件{'“' + source + '”' if source else ''}复制为“{target}”；完整位置见任务详情。"
@@ -206,7 +207,7 @@ def tool_result_text(result: dict[str, Any]) -> str:
             record = _detail_record(output, calendar=name != "timer_create")
             if record:
                 return detail.split("；", 1)[0] + "\n" + record
-        if isinstance(output, dict) and name in {"write_text", "python_to_file", "plot_chart", "document_copy", "document_move", "document_delete", "screenshot_capture"}:
+        if isinstance(output, dict) and name in {"write_text", "python_to_file", "plot_chart", "create_document", "document_copy", "document_move", "document_delete", "screenshot_capture"}:
             fields = [(label + "：" + (_filename(output[key]) if key in {"source", "path"} else _bounded(output[key], 1024))) for key, label in
                       (("source", "原位置"), ("path", "位置"), ("bytes_written", "写入字节"), ("bytes_deleted", "删除字节")) if key in output]
             if fields:

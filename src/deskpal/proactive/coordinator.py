@@ -14,7 +14,8 @@ from deskpal.workflow.store import canonical
 from .policy import NotificationPolicy
 
 
-_FOLLOWUP_ARTIFACT_TOOLS = ('write_text', 'python_to_file', 'plot_chart', 'document_copy', 'document_move', 'document_delete', 'screenshot_capture')
+_FOLLOWUP_ARTIFACT_TOOLS = ('write_text', 'python_to_file', 'plot_chart', 'create_document',
+                            'document_copy', 'document_move', 'document_delete', 'screenshot_capture')
 _HAS_FOLLOWUP_RESULT = f"""EXISTS(
     SELECT 1 FROM attempt a WHERE a.task_id=t.id
     AND json_extract(a.result,'$.tool_name') IN ({','.join('?' for _ in _FOLLOWUP_ARTIFACT_TOOLS)})

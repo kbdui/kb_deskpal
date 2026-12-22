@@ -5,7 +5,8 @@ from pathlib import PurePosixPath
 import sqlite3
 from typing import Any
 
-_FILE_TOOLS = frozenset({"write_text", "python_to_file", "plot_chart", "document_copy", "document_move", "screenshot_capture", "document_delete"})
+_FILE_TOOLS = frozenset({"write_text", "python_to_file", "plot_chart", "create_document",
+                        "document_copy", "document_move", "screenshot_capture", "document_delete"})
 _DOCUMENT_SUFFIXES = frozenset({".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".pdf", ".docx", ".xlsx",
                                 ".pptx", ".odt", ".ods", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 

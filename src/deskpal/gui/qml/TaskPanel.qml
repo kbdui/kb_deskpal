@@ -12,6 +12,10 @@ Panel {
     readonly property var labels:({confirm:"确认并继续",reject_tools:"拒绝该操作并继续",cancel:"终止整个请求",task_pause:"暂停",task_continue:"继续",resume:"继续执行",review_uncertain:"核实结果",task_append_requirement:"追加要求"})
     readonly property var actions:[...new Set(acts.concat(["Paused","Created","Planning","Running","Waiting"].includes(review.status)?["task_append_requirement"]:[]))].filter(key=>labels[key])
     function params() { return {id:item.task_id,revision:review.task_revision} }
+    function plotSummary(plot) {
+        return ({line:"折线图",bar:"柱状图",scatter:"散点图"})[plot.kind]+" · "+plot.title+
+               "\n横轴 · "+plot.x+"    数据系列 · "+Array.prototype.join.call(plot.y||[],"、")
+    }
     color:Theme.canvas
     RowLayout {
         Caption { font.bold:true; text:card.review.title||"正在读取任务…" }
@@ -32,19 +36,45 @@ Panel {
             required property var modelData
             Caption { font.bold:true; text:(modelData.display_name||modelData.tool_name)+(modelData.tool_name==="role_update"?" · 将替换角色卡正文":"") }
             readonly property bool chart:modelData.tool_name==="plot_chart"
+            readonly property bool report:modelData.tool_name==="create_document"
             readonly property bool pythonFile:modelData.tool_name==="python_to_file" || chart
             readonly property var args:modelData.arguments||({})
             readonly property string script:(chart?args.transform:args.code)||""
-            Caption { text:pythonFile?"新建文件 · "+modelData.arguments.path:""; visible:!!text }
+            Caption { text:pythonFile||report?"新建文件 · "+args.path:""; visible:!!text }
+            Caption { text:report?"文档标题 · "+args.title:""; visible:!!text }
+            Repeater {
+                model:report?(args.sections||[]):[]
+                ColumnLayout {
+                    required property var modelData
+                    required property int index
+                    readonly property var part:modelData
+                    Layout.fillWidth:true
+                    Caption { font.bold:true; text:"第 "+(index+1)+" 节"+(part.heading?" · "+part.heading:"") }
+                    Caption {
+                        visible:!!text
+                        text:part.input_path?"输入文件 · "+part.input_path:part.upload_name?"本轮附件 · "+part.upload_name:part.csv_text?"内联表格":""
+                    }
+                    Caption { visible:!!text; text:part.chart?card.plotSummary(part.chart):"" }
+                    ToolButton {
+                        id:details
+                        visible:!!(part.text||part.csv_text||part.transform)
+                        checkable:true
+                        text:checked?"收起详情":part.transform?"查看详情与受限 Python 代码":"查看详情"
+                    }
+                    Caption { visible:!!text; text:details.checked?(part.text||""):"" }
+                    Caption { visible:!!text; text:details.checked&&part.csv_text?"表格数据\n"+part.csv_text:"" }
+                    Caption { visible:!!text; text:details.checked&&part.transform?"受限 Python 代码\n"+part.transform:"" }
+                }
+            }
             Caption { text:pythonFile&&modelData.arguments.input_path?"输入文件 · "+modelData.arguments.input_path:""; visible:!!text }
             Caption { text:chart&&args.upload_name?"本轮附件 · "+args.upload_name:""; visible:!!text }
-            Caption { visible:chart; text:chart?(({line:"折线图",bar:"柱状图",scatter:"散点图"})[args.kind]+" · "+args.title+"\n横轴 · "+args.x+"    数据系列 · "+Array.prototype.join.call(args.y||[],"、")):"" }
+            Caption { visible:chart; text:chart?card.plotSummary(args):"" }
             ToolButton { visible:chart&&!!args.csv_text; text:checked?"收起表格":"查看内联表格"; checkable:true; id:showTable }
             Caption { text:showTable.checked?args.csv_text:""; visible:!!text }
             ToolButton {
                 visible:pythonFile&&!!script; text:checked?"收起受限 Python 代码":"查看受限 Python 代码"; checkable:true; id:showCode
             }
-            Caption { text:pythonFile?(showCode.checked?script:""):Theme.describe(modelData.arguments); visible:!!text }
+            Caption { text:report?"":pythonFile?(showCode.checked?script:""):Theme.describe(modelData.arguments); visible:!!text }
         }
     }
     Repeater {

@@ -204,6 +204,11 @@ class LLMPlanner:
                         "不要重抄或虚构数据。不清楚列名时先统计。说明清洗、汇总或抽样，相关性不等于因果。"
                         "图表成功后自动展示，无需输出图片标签。\n")
             system = system.replace('[DECISION]', guidance + '[DECISION]', 1)
+        if any(spec.name == "create_document" for spec in specs):
+            guidance = ("[DOCUMENT] 需要交付 Word、Excel、PDF 文件时用 create_document，每次生成一份。"
+                        "按 sections 组织正文、数据表和图表，直接引用真实来源，禁止编造数值。"
+                        "图表内嵌，无需另存 PNG。只有成功回执才能说文件已生成。\n")
+            system = system.replace('[DECISION]', guidance + '[DECISION]', 1)
         if use_web:
             guidance = ('[WEB] 本次请求提供联网搜索。需要查证公开实时资料时，先直接进行服务端检索，'
                         '再答复。服务端检索无需提交 Deskpal 本地函数调用。'

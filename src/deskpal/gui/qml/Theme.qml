@@ -24,6 +24,8 @@ QtObject {
         if(level>8) return desktop.details(obj)
         let names={content:"内容",path:"路径",query:"查找",limit:"数量上限",title:"标题",name:"名称",reason:"原因",description:"说明",start_at:"开始",end_at:"结束",due_at:"时间",text:"正文",items:"结果",message:"消息",value:"值",success:"成功",
                    input_path:"输入文件",code:"代码",stdout:"打印结果",bytes_written:"写入字节数",
+                   sections:"章节",heading:"小标题",chart:"图表",format:"文件格式",kind:"类型",y_label:"纵轴说明",
+                   section_count:"章节数",chart_count:"图表数",table_count:"表格数",transform:"转换代码",csv_text:"表格数据",
                    upload_name:"本轮附件",x:"横轴",y:"数据系列",rows:"数据行数",columns:"列统计",series:"系列",
                    min:"最小值",max:"最大值",mean:"均值",median:"中位数",population_stddev:"总体标准差",
                    missing:"空值",distinct:"不同值",numeric_count:"有效数值",pearson_r:"相关系数",transformed:"已转换"}

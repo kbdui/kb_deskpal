@@ -51,7 +51,8 @@ from .learning import FeedbackLearning
 from deskpal.memory.coordinator import MemoryCoordinator
 
 _DESKTOP_USER = "用户从桌面提交"
-_WORKSPACE_EDITS = frozenset({"write_text", "python_to_file", "plot_chart", "document_copy", "document_move", "document_delete"})
+_WORKSPACE_EDITS = frozenset({"write_text", "python_to_file", "plot_chart", "create_document",
+                             "document_copy", "document_move", "document_delete"})
 
 
 class ApplicationService:
@@ -116,9 +117,12 @@ class ApplicationService:
         for tool in management_tools(self):
             self.tools.register_plugin_tool(AGENT, tool)
         if self.tools.text_broker is not None:
+            from deskpal.tools.report import ReportTool
             from deskpal.tools.tables import TableTool
             broker = self.tools.text_broker
-            self.tools.register_plugin_tool(FILES, TableTool(broker, self._table_upload))
+            tables = TableTool(broker, self._table_upload)
+            self.tools.register_plugin_tool(FILES, tables)
+            self.tools.register_plugin_tool(FILES, ReportTool(tables, self.tools.check_permission))
             self.tools.register_plugin_tool(FILES, TableTool(broker, self._table_upload,
                                                              publish_check=self.tools.check_permission))
         from deskpal.plugins import bundled

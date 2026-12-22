@@ -446,6 +446,52 @@ def test_python_report_authorization_and_attachment(app_model, auto, desktop):
     assert attachment["path"] == path and attachment["openable"]
 
 
+@pytest.mark.parametrize("ext", ["docx", "xlsx", "pdf"])
+def test_structured_document_delivery(app_model, ext):
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows document tools")
+    app, model, _ = app_model
+    original = model.chat
+    target = f"reports/分析.{ext}"
+    (app.core.workspace_dir / "source.csv").write_bytes(b"month,value\nJan,3\nFeb,5")
+    if ext != "docx":
+        app.set_workspace_edit(True, 0)
+
+    def chat(messages, *, tools=()):
+        if messages[0].content.startswith("[PLANNING]"):
+            model.rounds += 1
+            if model.rounds == 1:
+                assert "[DOCUMENT]" in messages[0].content
+                part = dict(input_path="source.csv", text="按月统计",
+                            chart=dict(title="对比", kind="line", x="month", y=["value"]))
+                args = dict(path=target, title="月度报告", sections=[part])
+                return LLMResponse("", (ToolCall("create_document", args, "report"),))
+            return LLMResponse("已生成月度报告。")
+        return original(messages, tools=tools)
+
+    model.chat = chat
+    conversation = app.conversation_ensure_default()
+    cid = conversation["id"]
+    task = app.submit("生成月度报告", conversation_id=cid, desktop_user=True,
+                      expected_context_epoch=conversation["context_epoch"], use_policy="cloud_allowed")
+    result = app.wait(task.id, timeout=15)
+    path = app.core.workspace_dir / target
+    if ext == "docx":
+        assert result.status == TaskStatus.WAITING and not path.exists()
+        review = app.task_review(task.id)
+        assert review["missing_permissions"]["ordinary_tools"] == ["create_document"]
+        assert review["steps"][0]["arguments"]["sections"][0]["input_path"] == "source.csv"
+        app.enqueue_confirmation(task.id, authorized_tools=["create_document"], plan_hash=review["plan_hash"])
+        result = app.wait(task.id, timeout=15)
+    assert result.status == TaskStatus.COMPLETED, result
+    assert result.tool_results[0].success and path.is_file()
+    reply = next(r for r in app.conversation_timeline(cid)["items"] if r["kind"] == "assistant_message")
+    file, = reply["attachments"]
+    assert file["openable"] and file["path"] == target
+    assert app.workspace_attachment_path(cid, reply["id"], file["id"])["local_path"] == str(path)
+
+
 @pytest.mark.parametrize("upload", [False, True])
 def test_chart_to_conversation_preview(app_model, monkeypatch, upload):
     import base64
