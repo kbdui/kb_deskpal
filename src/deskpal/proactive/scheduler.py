@@ -4,13 +4,13 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING
 
-from deskpal.agent.loop import READ_ONLY_TOOLS
+from deskpal.agent.capabilities import READ_ONLY_TOOLS
 
 if TYPE_CHECKING:
     from .coordinator import ProactiveCoordinator
 
 
-def settle_runs(self: "ProactiveCoordinator", db: sqlite3.Connection, now: datetime) -> None:
+def settle_runs(self: "ProactiveCoordinator", db: sqlite3.Connection, now: datetime, *, work_only: bool = False) -> None:
     rows = db.execute("""SELECT a.id,a.task_id,a.attempts,a.repeat_hours,t.status,t.result,t.cancel_requested,
         t.scrubbed,coalesce(r.scheduled_at,a.due_at) AS scheduled_at
         FROM attention a JOIN task t ON t.id=a.task_id LEFT JOIN attention_run r ON r.task_id=t.id
@@ -19,7 +19,8 @@ def settle_runs(self: "ProactiveCoordinator", db: sqlite3.Connection, now: datet
             (SELECT json_extract(data,'$.verdict') FROM audit_outbox WHERE task_id=t.id
              AND event='uncertain_reviewed' ORDER BY sequence DESC LIMIT 1) IN ('occurred','not_occurred')))))
         AND t.status IN ('Completed','Cancelled','Failed','NeedsReview','Uncertain')
-        ORDER BY t.updated_at LIMIT 32""").fetchall()
+        AND (NOT ? OR a.method='work')
+        ORDER BY t.updated_at LIMIT 32""", (work_only,)).fetchall()
     for row in rows:
         task_id, status = row['task_id'], row['status']
         db.execute("UPDATE attention_run SET settled_at=?,outcome=? WHERE task_id=?",

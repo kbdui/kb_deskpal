@@ -56,7 +56,8 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
             use_policy=source.get('use_policy', context.use_policy), created_at=historical_task.created_at.isoformat() if historical_task else created_at)
         refs.append(ref)
     for index, observation in enumerate(observations):
-        if observation.get('tool_name') in {'reflection_record', 'attention_list', 'topic_list'}:
+        if observation.get('tool_name') in {'reflection_record', 'attention_list', 'topic_list', 'work_history',
+                                            'tool_result_page', 'work_checkpoint'}:
             continue  # 思考成果和关注清单独立读取，不把旧计划当成新事实。
         content = json.dumps(observation, ensure_ascii=False, allow_nan=False)
         if len(content.encode('utf-8')) > 6000:
@@ -147,6 +148,15 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
             use_policy=ref.get('use_policy', context.use_policy)) for ref in previous['refs'])
     payload = dict(catalog=catalog, understandings=understandings, role=json.loads(context.role_json),
         previous_summary=previous, now=now.isoformat())
+    if request and context.origin != 'plugin':
+        with learning.app.store.read_connection() as db:
+            row = db.execute("""SELECT w.origin,w.criteria,s.number,s.progress,a.goal,i.title AS topic
+                FROM work_stage s JOIN work_item w USING(root_task) JOIN attention a ON a.id=s.attention_id
+                LEFT JOIN interest_topic i ON i.id=w.topic_id AND i.use_policy='cloud_allowed' AND i.status='active'
+                WHERE a.task_id=? OR s.attention_id IN (SELECT attention_id FROM work_checkpoint WHERE source_task=?)
+                ORDER BY s.number DESC LIMIT 1""", (task_id, task_id)).fetchone()
+            if row:
+                payload['work'] = dict(row)
     if management:
         payload['memory_requests'] = management
     rejections = learning.app.journal.rejected_authorizations(task_id)

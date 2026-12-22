@@ -64,6 +64,7 @@ def for_learning(coordinator: 'ProactiveCoordinator', task_id: str, conversation
             LEFT JOIN turn_ref t ON json_extract(r.value,'$.kind')='dialogue_turn'
                 AND t.task_id=substr(json_extract(r.value,'$.id'),1,instr(json_extract(r.value,'$.id'),':')-1)
             WHERE a.status='pending' AND a.repeat_hours IS NULL AND a.goal<>''
+                AND NOT EXISTS(SELECT 1 FROM work_checkpoint w WHERE w.attention_id=a.id)
                 AND (e.object_id IS NOT NULL OR t.conversation_id=?)
             GROUP BY a.id
         ) SELECT a.* FROM matches m JOIN attention a ON a.id=m.id
@@ -129,6 +130,10 @@ def change(coordinator: 'ProactiveCoordinator', task_id: str, *, user: bool, end
     if not raw or raw['status'] not in {'pending', 'running', 'blocked'}:
         raise AttentionConflict('未找到仍在关注的对应事项，没有执行修改。')
     row = dict(raw)
+    with coordinator.store.read_connection() as db:
+        if db.execute('SELECT 1 FROM work_checkpoint WHERE attention_id=?', (row['id'],)).fetchone():
+            if not end or not user:
+                raise AttentionConflict('阶段续办只能由用户停止，不能改写交接内容。')
     if id and revision != version(row):
         raise AttentionConflict('关注已变化或版本缺失，请重新查询后判断。')
     if 'repeat_hours' in fields:

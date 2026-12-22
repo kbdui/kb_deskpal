@@ -18,6 +18,7 @@ _DISPLAY = {
     'qq_schedule_followup': ('安排 QQ 后续跟进', 'qq', '登记当前会话的内部复查或预先授权的主动聊天'),
     'qq_cancel_followup': ('取消 QQ 后续跟进', 'qq', '取消当前会话的后续工作，保留已发送的消息'),
     'work_checkpoint': ('登记阶段进度', 'agent', '记录进展并安排下一阶段'),
+    'work_history': ('查阅工作进度', 'agent', '在同一工作内按阶段核对委托和回执'),
     'topic_list': ('查看持续主题', 'agent', '查看兴趣与长期项目'),
     'topic_save': ('维护持续主题', 'agent', '记录进展、疑问和续想'),
     'tool_result_page': ('读取执行结果', 'agent', '分段读取本次任务的工具回执'),

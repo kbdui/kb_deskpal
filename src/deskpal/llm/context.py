@@ -28,7 +28,7 @@ def clock_view(clock: Mapping[str, Any]) -> dict[str, Any]:
 def role_view(role: Mapping[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {'character_card': {'text': role.get('character_card', {}).get('text', '')}}
     for layer, prefix in (('learned_habits', 'h'), ('user_understanding', 'u'), ('interaction_approach', 'a')):
-        result[layer] = [{**{k: row[k] for k in ('content', 'reason', 'nature', 'scope') if k in row},
+        result[layer] = [{**{k: row[k] for k in ('content', 'reason', 'nature', 'scope', 'uncertainty') if row.get(k)},
                           'id': f'{prefix}{index + 1}'} for index, row in enumerate(role.get(layer, []))]
     emotion = role.get('current_emotion')
     result['current_emotion'] = ({k: emotion[k] for k in (
@@ -113,6 +113,8 @@ def memory_view(content: str) -> Any:
         return content
     if not isinstance(value, dict) or value.get('type') != 'memory_evidence':
         return content
-    return {key: value[key] for key in ('type', 'memory_id', 'revision', 'claim_type', 'source_origin',
+    if 'character_self' in value.get('selected_by', ()):
+        value['perspective'] = '角色已采用的自我理解，可修订'
+    return {key: value[key] for key in ('type', 'memory_id', 'revision', 'claim_type', 'source_origin', 'perspective',
         'source_time', 'valid_from', 'valid_to', 'expires_at', 'content', 'status', 'uncertainty', 'destination',
         'subject', 'speaker_id', 'speaker_name', 'speaker_kind', 'channel') if key in value}

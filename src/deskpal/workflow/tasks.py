@@ -430,9 +430,21 @@ class PersistentTaskManager:
             assert result is not None
             return result
 
+    @staticmethod
+    def _clear_stages(conn, task_id: str) -> None:
+        # 保留原任务账本，撤销工作交接、派生上下文和附件索引。
+        roots = "SELECT root_task FROM work_checkpoint WHERE source_task=? OR root_task=?"
+        stages = "SELECT attention_id FROM work_checkpoint WHERE root_task IN (" + roots + ")"
+        conn.execute("UPDATE task_origin SET basis='' WHERE task_id IN (SELECT task_id FROM attention_run "
+                     "WHERE attention_id IN (" + stages + "))", (task_id, task_id))
+        conn.execute("UPDATE attention SET goal='',basis='',refs='[]',status='cancelled' WHERE id IN ("
+                     + stages + ")", (task_id, task_id))
+        conn.execute("DELETE FROM work_item WHERE root_task IN (" + roots + ")", (task_id, task_id))
+
     def clear_working_context(self, task_id: str) -> None:
         """清除已撤销会话的工作副本，保留任务结果、工具执行记录和日程。"""
         with self.store.transaction() as conn:
+            self._clear_stages(conn, task_id)
             for table in ('context_snapshot', 'context_history', 'context_archive_source', 'task_amendment'):
                 conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             conn.execute("UPDATE submission SET status='Blocked' WHERE task_id=? AND status IN ('Queued','Claimed')", (task_id,))
@@ -463,7 +475,7 @@ class PersistentTaskManager:
                     conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             conn.execute("DELETE FROM companion_effect_outbox WHERE task_id=?", (task_id,))
             conn.execute("DELETE FROM interest_topic WHERE source_task=?", (task_id,))
-            conn.execute("UPDATE attention SET goal='',basis='',refs='[]',status='cancelled' WHERE id IN (SELECT attention_id FROM work_checkpoint WHERE source_task=? OR root_task=?)", (task_id, task_id))
+            self._clear_stages(conn, task_id)
             conn.execute("UPDATE attention SET goal='',basis='',refs='[]',status='cancelled' WHERE task_id=? OR id IN (SELECT a.id FROM attention a,json_each(a.refs) r WHERE json_extract(r.value,'$.id') IN (?,?))", (task_id, task_id+":user", task_id+":assistant"))
             conn.execute("UPDATE dependency_version SET active=0,revision=revision+1 WHERE kind='dialogue_turn' AND object_id IN (?,?,?)", (task_id, task_id + ":user", task_id + ":assistant"))
             conn.execute("UPDATE submission SET status='Blocked' WHERE task_id=? AND status IN ('Queued','Claimed')", (task_id,))

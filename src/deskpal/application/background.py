@@ -36,7 +36,7 @@ class BackgroundWork:
         while not app._rule_stop.is_set():
             if not app._cleanup_pending:
                 operations = [app.learning.repository.archive_due_candidates, app.plugins.tick]
-                if app.config.proactive.enabled and monotonic() >= next_proactive:
+                if monotonic() >= next_proactive:
                     operations.append(app.proactive.poll)
                     next_proactive = monotonic() + app.config.proactive.poll_interval_seconds
                 failure = None

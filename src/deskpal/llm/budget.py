@@ -61,7 +61,7 @@ def fit_references(rows: list[dict[str, Any]], limit: int) -> str:
                 if saved > 0:
                     row['results'][index] = reduced
                     total -= saved
-    for kinds in (('unorganized_materials',), ('user_reference', 'assistant_reference', 'tool_fact'), ('conversation_summary',)):
+    for kinds in (('related_topics',), ('unorganized_materials',), ('user_reference', 'assistant_reference', 'tool_fact'), ('conversation_summary',)):
         while total > limit:
             index = next((i for i, row in enumerate(rows) if row.get('kind') in kinds), None)
             if index is None:

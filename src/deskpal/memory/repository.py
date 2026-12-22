@@ -475,6 +475,20 @@ class SQLiteMemoryRepository:
                 item = self._get(replacement[0][0])
             return item
 
+    def character_heads(self, subject: str) -> tuple[MemoryItem, ...]:
+        """只取本角色已采用的自身理解，不从用户偏好、待确认或旧版本推断身份。"""
+        with self._lock:
+            self._open()
+            rows = self._db.execute("""SELECT r.*,s.payload AS source_payload
+                FROM memory_heads h JOIN memory_revisions r ON h.id=r.id AND h.revision=r.revision
+                JOIN memory_sources s ON s.id=r.source_id
+                WHERE r.status='accepted' AND json_extract(r.draft,'$.subject')=?
+                AND json_extract(r.draft,'$.destination')='facts'
+                AND json_extract(r.draft,'$.claim_type')='hypothesis'
+                AND coalesce(json_extract(r.draft,'$.profile_key'),'')=''
+                ORDER BY r.recorded_at DESC,r.id LIMIT 32""", (subject,))
+            return tuple(self._decode(row) for row in rows)
+
     def retrieval_heads(self, *, include_profiles: bool, lexical_match=None) -> tuple[MemoryItem, ...]:
         """紧凑投影筛选后再解码证据，向量模式仍保留全部有效向量候选。"""
         with self._lock:

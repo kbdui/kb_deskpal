@@ -12,10 +12,7 @@ from deskpal.tools.models import PermissionLevel, ToolContext, ToolResult
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.plugins.execution import ChannelDenied
 
-READ_ONLY_TOOLS = frozenset({"time", "echo", "read_text", "run_python", "analyze_table", "document_search", "document_classify",
-    "read_document", "search_documents",
-    "calendar_list", "calendar_events", "timer_list", "timer_events", "memory_search", "role_read", "task_list",
-    "notification_status", "attention_list", "tool_result_page", "topic_list"})
+from .capabilities import READ_ONLY_TOOLS
 
 
 def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: Any,
@@ -31,6 +28,9 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
     completed = len(attempts)
     all_calls = list(plan.steps)
     seen = {(call.name, _canonical(call.arguments)) for call in all_calls[:completed]}
+    if journal and not channel and journal.origin(task_id)['kind'] == 'proactive':
+        seen.update((call.name, _canonical(call.arguments)) for call in journal.previous_effects(task_id)
+                    if call.name not in read_only)
     started = monotonic()
     control = getattr(core, "_task_control", None)
     elapsed = control.snapshot(task_id)["elapsed"] if control else 0.0

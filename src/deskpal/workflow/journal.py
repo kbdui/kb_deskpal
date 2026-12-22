@@ -350,6 +350,26 @@ class ExecutionJournal:
             conn.execute("UPDATE attempt SET status=?,result=? WHERE id=?", (status, encoded, attempt_id))
             self.store.record_event("step_finished", row["task_id"], {"attempt_id": attempt_id, "status": status})
 
+    def previous_effects(self, task_id: str) -> tuple[ToolCall, ...]:
+        """仅看同一工作已成功的实际步骤，避免跨阶段再次执行相同写入。"""
+        with self.store.read_connection() as db:
+            rows = db.execute("""SELECT k.source_task,a.step_index FROM attention_run r
+                JOIN work_stage current ON current.attention_id=r.attention_id
+                JOIN work_stage prior ON prior.root_task=current.root_task AND prior.number<=current.number
+                JOIN work_checkpoint k ON k.attention_id=prior.attention_id
+                JOIN attempt a ON a.task_id=k.source_task
+                WHERE r.task_id=? AND a.status='Succeeded' AND json_extract(a.result,'$.outcome')='known'
+                AND json_extract(a.result,'$.success')=1 ORDER BY prior.number,a.step_index""", (task_id,)).fetchall()
+            previous = None
+            calls = []
+            for source, index in rows:
+                if previous is None or previous.task_id != source:
+                    previous = self.get_plan(source)
+                if previous is None or not 0 <= index < len(previous.plan.steps):
+                    raise WorkflowBlocked('无法核对已执行的阶段，已停止续办。')
+                calls.append(previous.plan.steps[index])
+            return tuple(calls)
+
     def attempts(self, task_id: str) -> tuple[StepAttempt, ...]:
         with self.store.transaction() as conn:
             rows = conn.execute("SELECT * FROM attempt WHERE task_id=? ORDER BY step_index", (task_id,)).fetchall()

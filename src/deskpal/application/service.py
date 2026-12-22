@@ -50,9 +50,7 @@ from .tool_catalog import ToolCatalog, display_name
 from .learning import FeedbackLearning
 from deskpal.memory.coordinator import MemoryCoordinator
 
-_DESKTOP_USER = "用户从桌面提交"
-_WORKSPACE_EDITS = frozenset({"write_text", "python_to_file", "plot_chart", "create_document",
-                             "document_copy", "document_move", "document_delete"})
+from deskpal.agent.capabilities import DESKTOP_USER as _DESKTOP_USER, WORKSPACE_EDITS as _WORKSPACE_EDITS
 
 
 class ApplicationService:
@@ -401,12 +399,23 @@ class ApplicationService:
         if tool_name not in _WORKSPACE_EDITS or not self.workspace_edit_settings()["auto_edit_enabled"]:
             return False
         origin = self.journal.origin(task_id)
-        return origin["kind"] == "proactive" or (origin["kind"] == "user" and origin["basis"] == _DESKTOP_USER)
+        if origin["kind"] != "proactive":
+            return origin["kind"] == "user" and origin["basis"] == _DESKTOP_USER
+        # 后台调度不能使远程委托升级为桌面自动编辑。每个阶段重新查根任务来源。
+        with self.store.read_connection() as db:
+            work = db.execute("""SELECT w.origin,o.basis FROM attention_run r JOIN work_stage s USING(attention_id)
+                JOIN work_item w USING(root_task) LEFT JOIN task_origin o ON o.task_id=w.root_task
+                WHERE r.task_id=?""", (task_id,)).fetchone()
+            return (not work or work['origin'] == 'character'
+                    or (work['origin'] == 'desktop' and work['basis'] == _DESKTOP_USER))
 
     def revoke_desktop_workspace_edit(self, task_id: str) -> None:
         with self.store.transaction() as db:
             db.execute("DELETE FROM task_origin WHERE task_id=? AND kind='user' AND basis=?",
                        (task_id, _DESKTOP_USER))
+            db.execute("""DELETE FROM task_origin WHERE kind='user' AND basis=? AND task_id IN
+                (SELECT s.root_task FROM work_stage s JOIN attention_run r USING(attention_id)
+                WHERE r.task_id=?)""", (_DESKTOP_USER, task_id))
 
     def submit(self, request: str, *, command_id: str | None = None,
                authorized_tools: Iterable[str] = (), high_risk_authorized_tools: Iterable[str] = (),
@@ -584,14 +593,19 @@ class ApplicationService:
 
     def _task_upload(self, task_id: str, name: str, *, binary: bool):
         from deskpal.sandbox.errors import IsolationError
+        from deskpal.work.resources import upload_owner
         with self.store.read_connection() as db:
             self.store.check_privacy(db, task_id)
+            try:
+                owner = upload_owner(db, self, task_id, name)
+            except ValueError as exc:
+                raise IsolationError(str(exc)) from exc
             rows = db.execute("""SELECT CASE WHEN ? THEN u.content ELSE u.extracted END
                 FROM chat_upload u JOIN task t ON t.id=u.task_id
                 JOIN turn_ref r ON r.task_id=t.id JOIN conversation c ON c.id=r.conversation_id
                 WHERE u.task_id=? AND u.name=? AND u.mime='' AND t.scrubbed=0 AND c.deleted_at IS NULL
                 AND c.context_epoch=r.epoch AND t.use_policy='cloud_allowed' LIMIT 2""",
-                (binary, task_id, name)).fetchall()
+                (binary, owner, name)).fetchall()
         if len(rows) != 1:
             raise IsolationError("本任务缺少可用的附件或存在同名附件，请核对文件名。")
         return rows[0][0]

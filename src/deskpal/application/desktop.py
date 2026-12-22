@@ -163,7 +163,10 @@ class DesktopFacade:
         if operation == "interaction_snapshot":
             if args:
                 raise ValueError("Interaction snapshot takes no parameters")
-            return app.interaction_snapshot()
+            snapshot = app.interaction_snapshot()
+            from .perspective import character_preview
+            snapshot['self_understanding'] = character_preview(app, snapshot['character_card']['id'])
+            return snapshot
         if operation in {"task_pause", "task_continue"}:
             self._command(args)
             return app.pause_task(**args) if operation == "task_pause" else app.continue_task(**args)
@@ -436,7 +439,7 @@ class DesktopFacade:
             raise ValueError("Notification entity_id must be non-empty")
         if kind == "task":
             if self.app.journal.origin(entity_id)['kind'] == 'proactive':
-                if not self.app.proactive.can_publish(entity_id):
+                if not self.app.proactive.can_publish(entity_id, notification=True):
                     return None
                 task = self.app.tasks.get(entity_id)
                 if task is None or not isinstance(task.result, dict) or not task.result.get('response'):

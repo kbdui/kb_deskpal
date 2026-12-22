@@ -363,7 +363,9 @@ class InteractionCoordinator:
                         raise WorkflowBlocked("交流背景来源已变化，不能继续使用旧理解。")
             guard()
             # 理解与首次规划合并；先提供原句检索结果，模型可在同次决策提出补查。
-            bundle = self.retrieve(request)
+            from .perspective import prepare_perspective
+            bundle, extra = prepare_perspective(self, origin, role['role_id'], request)
+            planning.extend(extra)
             guard()
             warnings.extend(bundle.warnings)
             planning.append(self._clock_context(task_id, origin["kind"]))

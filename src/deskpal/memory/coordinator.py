@@ -99,6 +99,35 @@ class MemoryCoordinator:
             raise MemoryError("Retriever returned an invalid context bundle")
         return result
 
+    def with_character(self, bundle: RetrievalBundle, role_id: str) -> RetrievalBundle:
+        """增补少量自我认识，与普通记忆共用版本、失效、来源和遗忘检查。"""
+        from .retrieval import _eligible, _record
+        heads = getattr(self.repository, "character_heads", None)
+        if not heads or not role_id or len(bundle.records) >= 20 or bundle.epoch != self.repository.epoch:
+            return bundle
+        now = self._now()
+        extra, refs = [], []
+        seen = {key for key, _ in bundle.revisions}
+        size = 0
+        for item in heads("character:" + role_id):
+            if (item.id in seen or item.source.speaker_id != item.draft.subject
+                    or item.source.origin not in ("assistant_output", "character_reflection", "plugin_experience")
+                    or not _eligible(item, now, include_local=not self.cloud, as_of=now)):
+                continue
+            record = _record(item, ("character_self",))
+            cost = len(record.content.encode())
+            if size + cost > 4096 or bundle.bytes_used + size + cost > 65536:
+                continue
+            extra.append(record)
+            refs.append((item.id, item.revision))
+            size += cost
+            if len(extra) >= 3 or len(extra) + len(bundle.records) >= 20:
+                break
+        if not extra or bundle.epoch != self.repository.epoch:
+            return bundle
+        return RetrievalBundle(bundle.records + tuple(extra), bundle.revisions + tuple(refs),
+                               bundle.epoch, bundle.warnings, bundle.bytes_used + size)
+
     def retrieve_for_planning(self, query: str) -> RetrievalBundle:
         """Project verified non-profile memories without parsing display JSON.
 

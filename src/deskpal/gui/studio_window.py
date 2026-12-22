@@ -997,7 +997,7 @@ class StudioWindow(StudioChatSurface):
                 return
         if key == "activity":
             category = args.get("category", "all")
-            if tab not in ("pending", "recent") or category not in ("all", "chat", "reflection", "review"):
+            if tab not in ("pending", "recent", "topics") or category not in ("all", "chat", "reflection", "review", "work"):
                 return
             operation = "proactive_activity"
             params = {"tab": tab, "category": category, "offset": offset, "limit": limit}
@@ -1292,7 +1292,7 @@ class StudioWindow(StudioChatSurface):
             if expected in {"pending", "running", "blocked"} and item.get("attention_id"):
                 def stopped(data: dict) -> None:
                     if "_error" not in data:
-                        self._toast("已停止周期跟进。")
+                        self._toast("已停止续办，已完成的操作保留。" if item.get("category") == "work" else "已停止周期跟进。")
                     self.port.publish("activity-changed", {})
 
                 self.operations.send("attention_end", {"id": item["attention_id"], "expected_status": expected},

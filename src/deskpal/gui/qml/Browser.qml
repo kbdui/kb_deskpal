@@ -7,7 +7,7 @@ ColumnLayout {
     readonly property string page:hub.route
     readonly property var config:({
         plans:[["upcoming","近期安排"],["ongoing","进行中"],["completed","已完成"]],
-        activity:[["pending","待处理"],["recent","近期记录"]],
+        activity:[["pending","待处理"],["recent","近期记录"],["topics","持续主题"]],
         memory:[["facts","事实与偏好"],["episodes","共同经历"],["buffer","待确认的理解"]],
         plugins:[["tools","能力目录"],["plugins","插件"]]
     })
@@ -31,12 +31,14 @@ ColumnLayout {
     readonly property var rows:key==="plugins"?providers:(resultSet.items||[])
     readonly property var selected:rows.find(v=>v.id===currentId)||rows[0]||{}
     readonly property int limit:key==="tools"?50:12
-    readonly property var kinds:({chat:"主动联系",reflection:"自主思考",review:"后台复查"})
+    readonly property var kinds:({chat:"主动联系",reflection:"自主思考",review:"后台复查",work:"持续工作",topic:"持续主题"})
     readonly property var stages:({blocked:"待复核", pending:"待检查", running:"进行中", paused:"已暂停", done:"检查完成",message:"已发消息",quiet:"保持安静",no_message:"已检查", failed:"未完成", needs_review:"待核实", expired:"已过期",invalidated:"来源已失效",ended:"已结束",cancelled:"已取消"})
     readonly property var states:({ready:"可运行",disabled:"已停用",paused:"已暂停",quiet:"免打扰中",model_unavailable:"等待模型就绪"})
     function title(r) { return r.draft?.content||r.content||r.title||r.name||r.request||r.label||"未命名" }
     function time(r) { return desktop.date(r.start_at||r.due_at||r.updated_at||r.recorded_at||r.created_at||"") }
     function hint(r) {
+        if(r.category==="topic")return (r.origin==="character"?"角色兴趣":"用户委托")+" · "+(r.status==="active"?"关注中":stages[r.status])
+        if(r.category==="work")return "第 "+r.stage+" 阶段 · "+(r.status==="pending"?"等待续办":stages[r.status])+"  "+time(r)
         if(key==="plugins") return (r.tool_ids||[]).length+" 项工具"
         let state=page==="activity"?(kinds[r.category]+" · "+(r.memory_updated?"已更新记忆":stages[r.status]||"待检查")):
             tab==="upcoming"?(r.source==="timer"?"计时器":"日程"):Theme.status(r.status)
@@ -93,9 +95,9 @@ ColumnLayout {
                 onClicked:{ browser.tabIndex=index; browser.fetch(0,true) } }
         }
         ComboBox {
-            visible:browser.page==="activity"; model:["全部","主动联系","自主思考","后台复查"]
-            currentIndex:["all","chat","reflection","review"].indexOf(browser.category)
-            onActivated:i=>{ browser.category=["all","chat","reflection","review"][i];browser.fetch(0,true) }
+            visible:browser.page==="activity" && browser.tab!=="topics"; model:["全部","持续工作","主动联系","自主思考","后台复查"]
+            currentIndex:["all","work","chat","reflection","review"].indexOf(browser.category)
+            onActivated:i=>{ browser.category=["all","work","chat","reflection","review"][i];browser.fetch(0,true) }
         }
         ComboBox {
             visible:browser.key==="tools"; model:["全部插件",...browser.providers.map(v=>v.name)]
@@ -159,7 +161,8 @@ ColumnLayout {
                                 required property var modelData; text:modelData[0]
                                 onClicked:{
                                     let id=browser.selected.id, action=modelData[1]
-                                    if(action==="activity-stop")hub.confirm("停止周期跟进","停止后不再安排后续周期。",()=>hub.send(action,{id}))
+                                    if(action==="activity-stop" && browser.selected.category==="work")hub.confirm("停止续办","后续阶段将不再执行，已完成的操作会保留。",()=>hub.send(action,{id}))
+                                    else if(action==="activity-stop")hub.confirm("停止周期跟进","停止后不再安排后续周期。",()=>hub.send(action,{id}))
                                     else if(action==="tools") {browser.plugin=id;browser.tabIndex=0;browser.fetch(0,true)}
                                     else hub.send(action,{id,tab:browser.tab})
                                 }
@@ -197,6 +200,11 @@ ColumnLayout {
         Button { text:"下一页"; enabled:!browser.loading && !!(browser.resultSet.has_more||browser.resultSet.next_cursor); onClicked:browser.fetch(browser.offset+browser.limit,true) }
     }
     function facts(r) {
+        if(r.category==="topic")return [["关注原因",r.motivation],["当前理解",r.understanding],["进展",r.progress],
+            ["仍在思考",r.question],["下一步设想",r.next_action],["已安排续想",desktop.date(r.due_at||"")]].filter(v=>v[1])
+        if(r.category==="work")return [["来源",r.work_origin],["关联主题",r.topic],["验收条件",r.criteria],
+            ["上一阶段进展",r.progress],["上一阶段回执",r.receipt_count+" 项"],["未完成原因",r.failure_reason],
+            ["已发送",r.message?.text]].filter(v=>v[1])
         let labels={user_message:"聊天",tool_result:"执行结果",manual:"手动保存",conversation:"聊天",character_reflection:"角色自主思考",plugin_experience:"插件分享"}
         return [["结束",desktop.date(r.end_at||"")],["提醒",desktop.date(r.reminder_at||"")],["原因",r.reason||r.draft?.reason],
             ["待确认",r.draft?.uncertainty],["最晚归档",desktop.date(r.draft?.archive_after||"")],
@@ -208,7 +216,7 @@ ColumnLayout {
     function operations(r) {
         if(page==="plans")return [[tab==="upcoming"?"在聊天中调整":"查看原会话","plan-chat"]]
         if(page==="memory")return r.source?.session_id?[["查看来源聊天","memory-chat"]]:[]
-        if(page==="activity")return [[r.source&&"来源聊天","activity-source"],[r.message&&"已发消息","activity-message"],[r.stop_status&&"停止周期跟进","activity-stop"],[r.adjustable&&"在聊天中调整","activity-adjust"]].filter(v=>v[0])
+        if(page==="activity")return [[r.source&&"来源聊天","activity-source"],[r.message&&"已发消息","activity-message"],[r.stop_status&&(r.category==="work"?"停止续办":"停止周期跟进"),"activity-stop"],[r.adjustable&&"在聊天中调整","activity-adjust"]].filter(v=>v[0])
         return [[r.page_title,"plugin-page"],["查看工具","tools"]].filter(v=>v[0])
     }
     Dialog {

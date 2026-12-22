@@ -12,10 +12,11 @@ from deskpal.tasks.models import TaskStatus
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.workflow.store import canonical
 from .policy import NotificationPolicy
+from deskpal.work import resources
+from deskpal.agent.capabilities import WORKSPACE_EDITS
 
 
-_FOLLOWUP_ARTIFACT_TOOLS = ('write_text', 'python_to_file', 'plot_chart', 'create_document',
-                            'document_copy', 'document_move', 'document_delete', 'screenshot_capture')
+_FOLLOWUP_ARTIFACT_TOOLS = (*sorted(WORKSPACE_EDITS), 'screenshot_capture')
 _HAS_FOLLOWUP_RESULT = f"""EXISTS(
     SELECT 1 FROM attempt a WHERE a.task_id=t.id
     AND json_extract(a.result,'$.tool_name') IN ({','.join('?' for _ in _FOLLOWUP_ARTIFACT_TOOLS)})
@@ -53,9 +54,10 @@ class ProactiveCoordinator:
         with self.store.transaction() as db:
             db.execute("INSERT OR IGNORE INTO proactive_method VALUES('maintenance',1)")
             db.execute("INSERT OR IGNORE INTO proactive_method VALUES('reflection',1)")
+            db.execute("INSERT OR IGNORE INTO proactive_method VALUES('work',1)")
 
     def register_trigger(self, name: str, trigger: Callable[[], None]) -> None:
-        if not isinstance(name, str) or not 1 <= len(name) <= 32 or not name.replace('_', '').isalnum() or not callable(trigger):
+        if not isinstance(name, str) or name == 'work' or not 1 <= len(name) <= 32 or not name.replace('_', '').isalnum() or not callable(trigger):
             raise ValueError('Invalid internal trigger')
         with self.store.transaction() as db:
             db.execute('INSERT OR IGNORE INTO proactive_method VALUES(?,1)', (name,))
@@ -113,7 +115,7 @@ class ProactiveCoordinator:
     def offer(self, *, key: str, method: str, goal: str, basis: str, refs: list[dict[str, Any]],
               due_at: str | None = None, expires_at: str | None = None, repeat_hours: int | None = None) -> str:
         now = self.clock()
-        if method not in self.triggers or not goal.strip() or len(goal.encode()) > 4096 or not basis.strip() or len(basis.encode()) > 4096:
+        if (method != 'work' and method not in self.triggers) or not goal.strip() or len(goal.encode()) > 4096 or not basis.strip() or len(basis.encode()) > 4096:
             raise ValueError('Invalid attention')
         due = now if due_at is None else datetime.fromisoformat(due_at)
         end = now + timedelta(days=2) if expires_at is None else datetime.fromisoformat(expires_at)
@@ -237,7 +239,7 @@ class ProactiveCoordinator:
     def valid(self, row: dict[str, Any]) -> bool:
         if row['status'] in {'invalidated', 'cancelled', 'expired'}:
             return False
-        if row['method'] not in self.triggers or (row['repeat_hours'] is None and self.clock() >= datetime.fromisoformat(row['expires_at'])):
+        if (row['method'] != 'work' and row['method'] not in self.triggers) or (row['repeat_hours'] is None and self.clock() >= datetime.fromisoformat(row['expires_at'])):
             return False
         with self.store.read_connection() as db:
             if self.app.config.llm.is_cloud and db.execute(
@@ -321,6 +323,7 @@ class ProactiveCoordinator:
                     LEFT JOIN task_origin o ON o.task_id=t.id
                     WHERE t.status='Completed' AND t.scrubbed=0 AND t.created_at>=?
                     AND (o.kind IS NULL OR o.kind='user')
+                    AND NOT EXISTS(SELECT 1 FROM work_checkpoint w WHERE w.source_task=t.id)
                     AND NOT EXISTS(SELECT 1 FROM context_snapshot s WHERE s.task_id=t.id AND s.purpose='plugin_execution')
                     AND NOT EXISTS(SELECT 1 FROM attention f WHERE f.source_key='opportunity:' || t.id)
                     AND {_HAS_FOLLOWUP_RESULT} ORDER BY t.updated_at DESC LIMIT 8""",
@@ -431,7 +434,19 @@ class ProactiveCoordinator:
 
     def poll(self) -> None:
         app, now = self.app, self.clock()
-        if app._closing or app._cleanup_pending or not app.config.proactive.enabled:
+        if app._closing or app._cleanup_pending:
+            return
+        # 显式委托不消耗主动联系名额。关闭主动行为时只处理已有的桌面委托。
+        from deskpal.work.scheduler import dispatch
+        with self.store.read_connection() as db:
+            has_work = db.execute("""SELECT 1 FROM attention WHERE method='work'
+                AND status IN ('pending','running') LIMIT 1""").fetchone()
+        if not has_work and not app.config.proactive.enabled:
+            return
+        with self.store.transaction() as db:
+            settle_runs(self, db, now, work_only=not app.config.proactive.enabled)
+            db.execute("UPDATE attention SET status='expired' WHERE status='pending' AND repeat_hours IS NULL AND expires_at<=?", (now.isoformat(),))
+        if (has_work and dispatch(self, now)) or not app.config.proactive.enabled:
             return
         self.policy.snapshot()
         with self.store.read_connection() as db:
@@ -447,8 +462,6 @@ class ProactiveCoordinator:
                     self.trigger_errors[name] = type(error).__name__
                     continue
         with self.store.transaction() as db:
-            settle_runs(self, db, now)
-            db.execute("UPDATE attention SET status='expired' WHERE status='pending' AND repeat_hours IS NULL AND expires_at<=?", (now.isoformat(),))
             methods = {row['name']: bool(row['enabled']) for row in db.execute('SELECT * FROM proactive_method')}
         dispatcher = app._dispatcher.diagnostics()
         if dispatcher['active_task_id'] or dispatcher['pending_operations'] or dispatcher['internal_active']:
@@ -488,7 +501,7 @@ class ProactiveCoordinator:
             return False
         with self.store.read_connection() as db:
             row = db.execute("""SELECT * FROM attention WHERE status='pending'
-                AND method NOT IN ('maintenance','reflection') AND due_at<=?
+                AND method NOT IN ('maintenance','reflection','work') AND due_at<=?
                 AND NOT EXISTS (SELECT 1 FROM work_checkpoint w JOIN task t ON t.id=w.source_task
                     WHERE w.attention_id=attention.id AND t.status NOT IN
                     ('Completed','Failed','Cancelled','Uncertain','NeedsReview'))
@@ -497,7 +510,10 @@ class ProactiveCoordinator:
             return False
         item = self._refresh_due_sources(dict(row))
         with self.store.read_connection() as db:
-            daily = db.execute("SELECT COUNT(*) FROM task_origin o JOIN task t ON t.id=o.task_id WHERE o.kind='proactive' AND t.created_at>=?", ((now-timedelta(days=1)).isoformat(),)).fetchone()[0]
+            daily = db.execute("""SELECT COUNT(*) FROM task_origin o JOIN task t ON t.id=o.task_id
+                WHERE o.kind='proactive' AND t.created_at>=? AND NOT EXISTS(SELECT 1 FROM attention_run r
+                JOIN attention a ON a.id=r.attention_id WHERE r.task_id=t.id AND a.method='work')""",
+                ((now-timedelta(days=1)).isoformat(),)).fetchone()[0]
         if daily >= 16:
             return False
         if not self.valid(item):
@@ -536,6 +552,14 @@ class ProactiveCoordinator:
                 return None
             destinations.add((row['id'], row['epoch']))
         conversation = next(iter(destinations)) if len(destinations) == 1 else None
+        work = resources.work_for(db, item['id'])
+        if work:
+            root = db.execute("SELECT conversation_id,epoch FROM turn_ref WHERE task_id=?", (work['root_task'],)).fetchone()
+            if not root or not resources.live(db, work, self.app) or (conversation and tuple(root) != conversation):
+                db.execute("UPDATE attention SET status='invalidated' WHERE id=?", (item['id'],))
+                return None
+            conversation = tuple(root)
+            basis = resources.basis(db, work)
         key = key_prefix + ':' + item['id'] + ':' + str(item['attempts'])
         if item['repeat_hours'] is not None:
             key += ':' + item['due_at']
@@ -588,11 +612,21 @@ class ProactiveCoordinator:
                 sources.append(value)
         schedule = {} if item['repeat_hours'] is None else dict(repeat_hours=item['repeat_hours'],
             schedule_note='已登记周期。处理当前一轮，程序负责后续周期，无需再次安排同一事项。')
+        if item['method'] == 'reflection':
+            with self.store.read_connection() as db:
+                topic = db.execute("""SELECT id,revision,title,origin,question,understanding,progress FROM interest_topic
+                    WHERE attention_id=? AND status='active' AND use_policy='cloud_allowed'""", (item['id'],)).fetchone()
+            if topic:
+                schedule['topics'] = [dict(topic)]
+                if len(canonical(dict(reason=item['basis'], **schedule)).encode()) > 8100:
+                    schedule['topics'] = [{k:topic[k] for k in ('id','revision','title','origin')}]
         basis = canonical(dict(reason=item['basis'], sources=sources, **schedule))
         if len(basis.encode()) > 8192:
             basis = canonical(dict(reason=item['basis'], source_refs=json.loads(item['refs']), **schedule))
         if len(basis.encode()) > 8192:
             basis = canonical(dict(reason=item['basis'], **schedule))
+        if len(basis.encode()) > 8192:
+            basis = canonical(dict(reason=item['basis']))
         return basis, policy
 
     def _submit_free(self, now: datetime, due: str, expires: str, attempt: int) -> str:
@@ -684,12 +718,19 @@ class ProactiveCoordinator:
     def validate_task(self, task_id: str, refs: Any = ()) -> None:
         with self.store.read_connection() as db:
             row = db.execute('SELECT * FROM attention WHERE task_id=?', (task_id,)).fetchone()
+            if row and row['status'] == 'running':
+                work = resources.current(db, self.app, task_id)
+                if row['method'] == 'work' and not work:
+                    raise WorkflowBlocked('阶段交接已失效。')
+                if work and work['origin'] != 'desktop' and not self.app.config.proactive.enabled:
+                    raise WorkflowBlocked('主动行为已关闭。')
         if row is not None and not self.valid(dict(row)):
             raise WorkflowBlocked('Attention source expired or changed')
 
-    def can_publish(self, task_id: str) -> bool:
-        if self.app._closing or not self.policy.allowed('chat') or self.policy.is_quiet(self.clock()):
+    def can_publish(self, task_id: str, *, notification: bool = False) -> bool:
+        if self.app._closing:
             return False
+        muted = not self.policy.allowed('chat') or self.policy.is_quiet(self.clock())
         with self.store.read_connection() as db:
             destination = db.execute("""SELECT 1 FROM turn_ref r JOIN conversation c ON c.id=r.conversation_id
                 WHERE r.task_id=? AND r.epoch=c.context_epoch AND c.archived_at IS NULL AND c.deleted_at IS NULL""",
@@ -697,4 +738,7 @@ class ProactiveCoordinator:
             if destination is None:
                 return False
             row = db.execute('SELECT * FROM attention WHERE task_id=?', (task_id,)).fetchone()
+        # 已委托工作的结果可回到原聊天；静音只抑制桌面打扰，不丢弃交付物。
+        if muted and (notification or not row or row['method'] != 'work'):
+            return False
         return row is None or (row['status'] in {'running', 'done'} and self.valid(dict(row)))

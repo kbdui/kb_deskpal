@@ -74,12 +74,36 @@ def save(app: Any, task_id: str, *, id: str = '', revision: int | None = None,
         return {key:data[key] for key in ('id','revision','status','attention_id')}
 
 
+def related(store: Any, request: str) -> list[dict]:
+    """普通对话只提示相关主题。主题不替代原会话上下文或实际任务依据。"""
+    from deskpal.memory.retrieval import _lexical
+    with store.read_connection() as db:
+        rows = db.execute("""SELECT id,revision,title,origin,question,understanding
+            FROM interest_topic WHERE status='active' AND use_policy='cloud_allowed'
+            ORDER BY updated_at DESC,id LIMIT 32""").fetchall()
+    def relevance(row):
+        if row['title'].casefold() in request.casefold():
+            return 1.0
+        return _lexical(request, row['title'] + ' ' + row['question'])
+    ranked = sorted(((relevance(r), dict(r)) for r in rows), key=lambda pair: -pair[0])
+    return [row for score, row in ranked if score >= .35 and len(canonical(row).encode()) <= 1600][:2]
+
+
 def reflection_basis(app: Any) -> tuple[str, str]:
     data = dict(purpose='reflection', opportunity='free', reason='低频自主思考机会，不是用户请求', topics=[])
     # 自由思考在发送前沿用云端许可。受限主题仅通过本地模型的显式查询读取。
-    with app.store.read_connection() as db:
-        for row in db.execute("""SELECT id,title,revision,origin,progress,question,next_action FROM interest_topic
-                WHERE status='active' AND use_policy='cloud_allowed' ORDER BY updated_at DESC,id LIMIT 3"""):
-            if len(canonical([*data['topics'], dict(row)]).encode()) <= 6800:
-                data['topics'].append(dict(row))
+    with app.store.transaction() as db:
+        rows = db.execute("""SELECT i.id,title,revision,origin,motivation,understanding,progress,question,next_action
+            FROM interest_topic i LEFT JOIN topic_visit v ON v.topic_id=i.id
+            WHERE status='active' AND use_policy='cloud_allowed'
+            ORDER BY v.visited_at ASC,i.updated_at DESC,i.id LIMIT 32""").fetchall()
+        for row in rows:
+            topic = dict(row)
+            if len(canonical(topic).encode()) > 4000:
+                topic = {key: row[key] for key in ('id','title','revision','origin','question')}
+            if len(canonical([*data['topics'], topic]).encode()) <= 6800:
+                data['topics'].append(topic)
+                db.execute("INSERT OR REPLACE INTO topic_visit VALUES(?,?)", (row['id'], app.proactive.clock().isoformat()))
+                if len(data['topics']) == 3:
+                    break
     return canonical(data), 'cloud_allowed'

@@ -7,6 +7,7 @@ from deskpal.workflow.models import WorkflowBlocked
 from typing import Any
 
 from deskpal.proactive import management as attention
+from deskpal.agent.capabilities import BACKGROUND_TOOLS
 from deskpal.tools.models import PermissionLevel, ToolContext, ToolResult, ToolSpec
 
 
@@ -22,8 +23,7 @@ class ManagementTool:
         app = self.app
         output: dict[str, Any]
         origin = app.journal.origin(context.task_id)['kind']
-        if origin == 'proactive' and self.name not in {'task_list', 'tool_result_page', 'notification_status', 'memory_search', 'role_read',
-                                                      'work_checkpoint', 'topic_save', 'topic_list', 'attention_schedule', 'attention_list', 'attention_update', 'attention_end', 'reflection_record'}:
+        if origin == 'proactive' and self.name not in BACKGROUND_TOOLS:
             raise WorkflowBlocked('Proactive work cannot impersonate explicit user management intent')
         command = 'tool:' + sha256(canonical([context.task_id, self.name, dict(arguments)]).encode()).hexdigest()
         if self.name == 'reflection_record':
@@ -31,13 +31,20 @@ class ManagementTool:
             output = record(app, context.task_id, arguments['topic'], arguments['content'], arguments['reason'])
         elif self.name == 'notification_status':
             output = app.notification_policy.snapshot()
+        elif self.name == 'work_history':
+            from deskpal.work.resources import history
+            output = history(app, context.task_id, **arguments)
         elif self.name == 'tool_result_page':
             from deskpal.llm.budget import page
-            matches = [a.result for a in app.journal.attempts(context.task_id)
-                       if a.result and a.result.call_id == arguments['call_id']]
-            search = app.journal.web_search_result(context.task_id)
-            if search and search.call_id == arguments['call_id']:
-                matches.append(search)
+            if 'stage' in arguments:
+                from deskpal.work.resources import receipt
+                matches = receipt(app, context.task_id, arguments['stage'], arguments['call_id'])
+            else:
+                matches = [a.result for a in app.journal.attempts(context.task_id)
+                           if a.result and a.result.call_id == arguments['call_id']]
+                search = app.journal.web_search_result(context.task_id)
+                if search and search.call_id == arguments['call_id']:
+                    matches.append(search)
             if len(matches) != 1 or matches[0].output == {'output_omitted': True}:
                 return ToolResult(False, error='当前任务没有可读取的唯一回执，请重新核对编号。')
             output = page(canonical(matches[0].output), arguments.get('offset', 0), arguments.get('limit', 3000))
@@ -125,8 +132,11 @@ def management_tools(app: Any) -> tuple[ManagementTool, ...]:
     identity = {"type": "string", "minLength": 1, "maxLength": 200}
     revision = {"type": "integer", "minimum": 1}
     return (
-        ManagementTool(app, 'work_checkpoint', '登记下一阶段，当前任务成功结束后回原会话重新判断。仅在预算不足时单独调用，之后收尾，不重复已做操作。',
-            {name: {'type':'string','minLength':1,'maxLength':700} for name in ('progress','remaining')}, ['progress','remaining']),
+        ManagementTool(app, 'work_checkpoint', '确需分阶段时单独登记已有进展 progress、下一步 remaining。首次可给验收条件 criteria 和已有 topic_id。成功收尾后自动回原会话，权限重新检查。不要用于周期或普通回访。',
+            {**{name: {'type':'string','minLength':1,'maxLength':700} for name in ('progress','remaining')},
+             'criteria':{'type':'string','minLength':1,'maxLength':300}, 'topic_id':identity}, ['progress','remaining']),
+        ManagementTool(app, 'work_history', '仅续办中可用。按阶段号读原要求、补充与实际回执目录，阶段从1开始。用 tool_result_page(stage,call_id) 查详情。',
+            {'stage': revision, 'offset': {'type':'integer','minimum':0}, 'limit':{'type':'integer','minimum':1,'maximum':8000}}, ['stage']),
         ManagementTool(app, 'topic_list', '查看角色持续主题，默认仅活跃主题。主题不授予操作权限。',
             {'status': {'type':'string','enum':['active','paused','ended']}, 'offset': {'type':'integer','minimum':0}}, []),
         ManagementTool(app, 'topic_save', '保存有持续价值的主题，不记录推理。新建提供 title、origin 和 motivation，更新提供 id、revision 和变化字段。用户委托新建或改状态须引用当前用户原话 user_quote。next_action 为下一步设想，仅同时给出带时区 due_at 才安排续想。自由思考中要先用 reflection_record 保存实际依据。',
@@ -134,8 +144,8 @@ def management_tools(app: Any) -> tuple[ManagementTool, ...]:
              'status':{'type':'string','enum':['active','paused','ended']}, 'title':identity, 'due_at':identity,
              **{name:{'type':'string','maxLength':400} for name in
                 ('understanding','progress','question','motivation','next_action','user_quote')}}, []),
-        ManagementTool(app, 'tool_result_page', '用本任务的 call_id 分段读取被压缩的工具输出 JSON，offset 按字符计。',
-            {'call_id': identity, 'offset': {'type':'integer','minimum':0},
+        ManagementTool(app, 'tool_result_page', '按 call_id 分段读取本任务工具输出，查同一工作先前阶段另传 stage。offset 按字符计。',
+            {'call_id': identity, 'stage': revision, 'offset': {'type':'integer','minimum':0},
              'limit':{'type':'integer','minimum':1,'maximum':8000}}, ['call_id']),
         ManagementTool(app, 'task_list', '查找当前档案的实际任务编号与状态，用于理解用户要求暂停或继续哪项任务；默认列已暂停，目标不明确时询问用户', {'status': {'type':'string','enum':['Created','Planning','Running','Waiting','AwaitingInput','Paused']}}, []),
         ManagementTool(app, 'notification_status', '查看主动聊天与提醒各自的暂停状态及恢复时间', {}, []),

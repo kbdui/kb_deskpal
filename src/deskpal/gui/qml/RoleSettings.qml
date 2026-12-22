@@ -57,8 +57,30 @@ ColumnLayout {
         Button { text:"保存角色卡"; highlighted:true; enabled:card.enabled && !!card.text.trim(); onClicked:hub.send("save-card",{text:card.text}) }
     }
     Panel {
-        Caption { text:"逐渐形成的相处方式"; font.bold:true }
-        Caption { text:(role.snapshot.habits||[]).map(r=>r.content).filter(Boolean).join("\n")||"还没有形成长期相处习惯。" }
+        visible:!!role.snapshot.self_understanding?.length
+        Caption { text:"对自己的理解"; font.bold:true }
+        Repeater {
+            model:role.snapshot.self_understanding||[]
+            ColumnLayout {
+                required property var modelData
+                Layout.fillWidth:true
+                Caption { text:modelData.content }
+                Caption { muted:true; visible:!!text; text:modelData.uncertainty||"" }
+            }
+        }
+    }
+    Panel {
+        Caption { text:"逐渐形成的思考与相处方式"; font.bold:true }
+        Caption { visible:!(role.snapshot.habits||[]).length; muted:true; text:"还没有形成长期习惯。" }
+        Repeater {
+            model:role.snapshot.habits||[]
+            ColumnLayout {
+                required property var modelData
+                Layout.fillWidth:true
+                Caption { text:modelData.content }
+                Caption { muted:true; text:[modelData.nature==="explicit"?"明确约定":"从经历中形成",modelData.uncertainty].filter(Boolean).join(" · ") }
+            }
+        }
     }
     Panel {
         Caption { text:"当前情绪"; font.bold:true }

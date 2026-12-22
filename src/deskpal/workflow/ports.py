@@ -5,7 +5,7 @@ from typing import Any, Protocol
 
 from deskpal.planner.models import Plan
 from deskpal.tasks.models import Task
-from deskpal.tools.models import ToolResult, ToolSpec
+from deskpal.tools.models import ToolCall, ToolResult, ToolSpec
 
 from .models import PlanSnapshot, StepAttempt
 
@@ -41,6 +41,8 @@ class ExecutionJournalPort(Protocol):
     def finish_step(self, attempt_id: str, result: ToolResult) -> None: ...
 
     def attempts(self, task_id: str) -> tuple[StepAttempt, ...]: ...
+
+    def previous_effects(self, task_id: str) -> tuple[ToolCall, ...]: ...
 
     def mark_uncertain(self, task_id: str, error: str) -> Task: ...
 
