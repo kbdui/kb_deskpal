@@ -113,8 +113,17 @@ def memory_view(content: str) -> Any:
         return content
     if not isinstance(value, dict) or value.get('type') != 'memory_evidence':
         return content
-    if 'character_self' in value.get('selected_by', ()):
+    reasons = value.get('selected_by', ())
+    if 'character_self' in reasons:
         value['perspective'] = '角色已采用的自我理解，可修订'
+    elif 'tentative' in reasons:
+        value['perspective'] = '待确认，有争议或依据不足'
+    elif 'historical' in reasons:
+        value['perspective'] = '以往情况，适用期已结束'
+    elif 'previous_turn' in reasons:
+        value['perspective'] = '仅与上轮用户发言相关'
+    elif 'episode' in reasons:
+        value['perspective'] = '以往经历'
     return {key: value[key] for key in ('type', 'memory_id', 'revision', 'claim_type', 'source_origin', 'perspective',
         'source_time', 'valid_from', 'valid_to', 'expires_at', 'content', 'status', 'uncertainty', 'destination',
         'subject', 'speaker_id', 'speaker_name', 'speaker_kind', 'channel') if key in value}

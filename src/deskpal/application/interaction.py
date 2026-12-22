@@ -21,13 +21,14 @@ from deskpal.conversation.runtime import ConversationConflict, ConversationRunti
 from deskpal.llm.calls import ModelCallGateway
 from deskpal.llm.ports import LLMProvider
 from deskpal.memory.contracts import MemoryRuntime, RetrievalBundle
-from deskpal.memory.models import MemoryRecord
-from deskpal.memory.retrieval import _record
+from deskpal.memory.recall import TurnRecall
 from deskpal.tasks.models import TaskStatus
 from deskpal.workflow.humanization import HumanizationStore
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.workflow.tasks import PersistentTaskManager
 
+from . import recall
+from .perspective import prepare_perspective
 from .privacy import PrivacyCoordinator
 
 
@@ -122,7 +123,8 @@ class InteractionCoordinator:
             if drop_summary and item.get('kind') == 'conversation_summary':
                 return False
             return not any(kind == 'memory' and identity in changed_ids for kind, identity, _ in _refs(item.get('refs', ())))
-        planning = tuple(item for item in turn.planning_items if retained(item))
+        bundle = recall.combine(turn.retrieval, removed=changed_ids)
+        planning = recall.update_selection(tuple(item for item in turn.planning_items if retained(item)), bundle=bundle)
         with self.persistence.store.transaction() as db:
             # 沿用既有归档逻辑，保留旧快照和来源清理路径。
             self.persistence.renew_memory(task_id, '', 0, planning)
@@ -132,13 +134,12 @@ class InteractionCoordinator:
         self._prepared[task_id] = replace(turn, planning_items=planning,
             conversation_summary=next((item for item in planning if item.get("kind") == "conversation_summary"), None),
             history=tuple(item for item in turn.history if retained(item)),
-            memories=tuple(row.content for row in turn.memory_records if row.id not in changed_ids),
-            memory_records=tuple(row for row in turn.memory_records if row.id not in changed_ids),
-            retrieval=replace(turn.retrieval,
-                records=tuple(row for row in turn.retrieval.records if row.id not in changed_ids),
-                revisions=tuple(ref for ref in turn.retrieval.revisions if ref[0] not in changed_ids)))
+            memories=tuple(row.content for row in bundle.records), memory_records=bundle.records, retrieval=bundle)
 
-    def retrieve(self, request: str) -> RetrievalBundle:
+    def retrieve(self, request: str, context: TurnRecall | None = None) -> RetrievalBundle:
+        retrieve_turn = getattr(self.memory, 'retrieve_turn', None)
+        if context is not None and callable(retrieve_turn):
+            return retrieve_turn(request, context)
         return self.memory.retrieve(request)
 
     def apply_decision(self, task_id: str, decision: dict[str, Any] | None) -> bool:
@@ -187,7 +188,8 @@ class InteractionCoordinator:
                 **({'processing_field': 'context'} if rejected else {})})
             return rejected
         self.check(task_id)
-        bundle = self.retrieve(understood.retrieval_query)
+        bundle = self.retrieve(understood.retrieval_query, TurnRecall(turn.role_id,
+            excluded=frozenset(row.id for row in turn.memory_records), followup=True))
         self.check(task_id)
         if not self.memory.valid(bundle.revisions):
             raise WorkflowBlocked('Contextual retrieval changed')
@@ -200,36 +202,15 @@ class InteractionCoordinator:
         refs = _refs(understood.retrieval_refs)
         items += ({'kind': 'retrieval_context', 'query': understood.retrieval_query,
                    'instruction': False, 'externally_verified': False, 'refs': list(understood.retrieval_refs)},)
-        all_refs = tuple(sorted(set(turn.retrieval.revisions) | set(bundle.revisions)))
+        combined = recall.combine(turn.retrieval, bundle)
+        items = recall.update_selection(items, bundle=combined)
         self.persistence.renew_memory(task_id, '', 0, items,
-            extra_refs=refs + tuple(('memory', name, revision) for name, revision in bundle.revisions))
-        records = tuple({record.id: record for record in (*turn.memory_records, *bundle.records)}.values())
-        combined = RetrievalBundle(records=records, revisions=all_refs,
-            warnings=tuple(dict.fromkeys((*turn.retrieval.warnings, *bundle.warnings))))
+            extra_refs=refs + tuple(('memory', name, revision) for name, revision in combined.revisions))
         self._prepared[task_id] = replace(turn, planning_items=items, retrieval=combined,
-            memory_records=records, memories=tuple(record.content for record in records),
-            warnings=tuple(dict.fromkeys((*turn.warnings, *bundle.warnings))))
+            memory_records=combined.records, memories=tuple(record.content for record in combined.records),
+            warnings=tuple(dict.fromkeys((*turn.warnings, *combined.warnings))))
         self.check(task_id)
         return True
-
-    def _memory_records(self, refs: Any) -> tuple[MemoryRecord, ...]:
-        """按已冻结的真实引用恢复正文；不重新检索替换任务原先使用的证据。"""
-        selected = tuple((name, revision) for kind, name, revision in refs if kind == 'memory')
-        if not self.memory.valid(selected):
-            raise WorkflowBlocked('任务引用的记忆已变化，不能恢复旧正文。')
-        repository = getattr(self.memory, 'repository', None)
-        records: list[MemoryRecord] = []
-        size = 0
-        for identity, revision in selected:
-            item = repository.get(identity) if repository is not None else None
-            if item is None or item.revision != revision:
-                raise WorkflowBlocked('无法恢复任务的记忆依据。')
-            record = _record(item, ('task_context',))
-            length = len(record.content.encode('utf-8'))
-            if len(records) < 20 and size + length <= 65536:
-                records.append(record)
-                size += length
-        return tuple(records)
 
     def _role(self, conversation_id: str, epoch: int, task_id: str) -> dict[str, Any]:
         if not conversation_id:
@@ -364,13 +345,13 @@ class InteractionCoordinator:
                         raise WorkflowBlocked("交流背景来源已变化，不能继续使用旧理解。")
             guard()
             # 理解与首次规划合并；先提供原句检索结果，模型可在同次决策提出补查。
-            from .perspective import prepare_perspective
-            bundle, extra = prepare_perspective(self, origin, role['role_id'], request)
+            bundle, extra = prepare_perspective(self, origin, role['role_id'], request, history=planning)
             planning.extend(extra)
             guard()
             warnings.extend(bundle.warnings)
             planning.append(self._clock_context(task_id, origin["kind"]))
-            planning.insert(0, {"kind": "role_context", "data": role, "authority": "character_and_scoped_communication_only"})
+            planning.insert(0, {"kind": "role_context", "data": role, "recall_v1": recall.selection(bundle),
+                                "authority": "character_and_scoped_communication_only"})
             planning.insert(1, {"kind": "task_origin", "data": origin,
                 "instruction": False, "grants_permission": False})
             # 角色是必需资料；超预算只省略完整的最旧历史轮次。
@@ -382,6 +363,8 @@ class InteractionCoordinator:
                 old_id = str(oldest["source_ref"]["id"]).rsplit(":", 1)[0]
                 planning = [item for item in planning if not str(item.get("source_ref", {}).get("id", "")).startswith(old_id + ":")]
                 warnings.append("planning_context_limit")
+        if saved is not None:
+            bundle = recall.restore(self.memory, saved)
         refs = set(("memory", name, revision) for name, revision in bundle.revisions)
         for item in (*planning, *history):
             refs.update(_refs(item.get("refs", ())))
@@ -405,11 +388,7 @@ class InteractionCoordinator:
             self.persistence.save_context(task_id, digest, planning, tuple(sorted(refs)), "planning")
         if self.persistence.context(task_id, "expression") is None:
             self.persistence.save_context(task_id, sha256(encode(sorted(refs)).encode("utf-8")).hexdigest(), (), tuple(sorted(refs)), "expression")
-        memory_records = self._memory_records(saved['refs']) if saved is not None else tuple(bundle.records)
-        if saved is not None:
-            bundle = RetrievalBundle(records=memory_records,
-                revisions=tuple((name, revision) for kind, name, revision in saved['refs']
-                    if kind == 'memory' and name in {row.id for row in memory_records}))
+        memory_records = bundle.records
         result = PreparedTurn(task_id=task_id, privacy_epoch=privacy_epoch,
             conversation_id=identity if persistent else "", conversation_epoch=epoch, sequence=sequence,
             planning_items=tuple(planning), history=history, style="", role_json=encode(role),

@@ -857,7 +857,7 @@ def test_memory_correction_renews_context_and_keeps_old_snapshot(app_model):
     old = app.memory_command("remember", content="项目收件地址为北京")
     bundle = app.core.memory_runtime.retrieve("项目收件地址为北京")
     assert (old.id, old.revision) in bundle.revisions
-    app._interaction.retrieve = lambda request: bundle
+    app._interaction.retrieve = lambda request, context: bundle
     original = model.chat
     def chat(messages, *, tools=()):
         if messages[0].content.startswith("[PLANNING]"):
@@ -881,6 +881,8 @@ def test_memory_correction_renews_context_and_keeps_old_snapshot(app_model):
         history_count = connection.execute("SELECT COUNT(*) FROM context_history WHERE task_id=?", (task.id,)).fetchone()[0]
         assert history_count >= 2
     assert app.journal.get_plan(task.id).memory_refs == ()
+    saved = app._humanization.context(task.id, 'planning')
+    assert next(item for item in saved['items'] if item['kind'] == 'role_context')['recall_v1'] == []
     # 遗忘只失效仍在运行的相关上下文，不能连带清理已完成任务的记录。
     assert task.id not in app.journal.scrub_memory(old.id)
     with app.store.read_connection() as connection:
@@ -948,7 +950,7 @@ def test_tool_memory_query_keeps_restricted_source_and_derived_policy(app_model)
     from deskpal.memory.contracts import RetrievalBundle, UsePolicy
     app, model, probe = app_model
     private = app.core.memory_runtime.remember("仅本地的合成项目资料", use_policy=UsePolicy.LOCAL_ONLY)
-    app._interaction.retrieve = lambda request: RetrievalBundle()
+    app._interaction.retrieve = lambda request, context: RetrievalBundle()
     original = model.chat
     def chat(messages, *, tools=()):
         if messages[0].content.startswith("[PLANNING]"):

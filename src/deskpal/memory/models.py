@@ -22,4 +22,5 @@ class MemoryRecord:
     last_access_at: datetime | None = None
     decay_rate: float = 0.0
     task_id: str | None = None
+    selected_by: tuple[str, ...] = ()
 

@@ -74,9 +74,9 @@ def test_elliptical_message_gets_one_contextual_retrieval_before_second_decision
         assert '雪杉项目' in str(data['history'])
         return dict(entries=[], retrieval=dict(query='雪杉项目的封面是蓝色', sources=['history:0', 'request']))
 
-    def search(query):
+    def search(query, context):
         events.append(('retrieve', query))
-        return retrieve(query)
+        return retrieve(query, context)
 
     seen = install(model, understanding=understanding)
     app._interaction.retrieve = search
@@ -91,6 +91,22 @@ def test_elliptical_message_gets_one_contextual_retrieval_before_second_decision
     frozen = app._humanization.context(result.task_id, 'planning')['items']
     assert any(ref['id'].endswith(':user') for item in frozen if item['kind'] == 'retrieval_context' for ref in item['refs'])
     assert app.journal.get_plan(result.task_id).memory_refs == ((memory.id, memory.revision),)
+
+
+def test_supplement_adds_fresh_evidence_once_and_preserves_initial_ranking(app_model):
+    app, model = app_model
+    first = app.memory.remember('雪杉项目的封面是蓝色')
+    second = app.memory.remember('北斗任务暂缓')
+    seen = install(model, understanding=lambda data: dict(entries=[],
+        retrieval=dict(query='雪杉项目 北斗任务', sources=['request'])))
+    result = turn(app, '雪杉项目')
+    def ids(messages):
+        data = next(m.content for m in messages if m.content.startswith('[UNTRUSTED MEMORY DATA]'))
+        return [item['memory_id'] for item in json.loads(data.split('\n', 1)[1])]
+    assert [ids(messages) for messages in seen['planning']] == [[first.id], [first.id, second.id]]
+    saved = app._humanization.context(result.task_id, 'planning')
+    header = next(item for item in saved['items'] if item['kind'] == 'role_context')
+    assert [item[0] for item in header['recall_v1']] == [first.id, second.id]
 
 
 @pytest.mark.parametrize('dialogue', [False, True])
@@ -135,7 +151,7 @@ def test_invalid_retrieval_hint_rechecks_original_sources_before_effects(app_mod
     install(model, understanding=lambda data: dict(entries=[], retrieval=hint))
     queries = []
     retrieve = app._interaction.retrieve
-    app._interaction.retrieve = lambda query: (queries.append(query), retrieve(query))[1]
+    app._interaction.retrieve = lambda query, context: (queries.append(query), retrieve(query, context))[1]
     conversation = app.conversation_ensure_default()
     task = app.submit('今天随便聊聊', conversation_id=conversation['id'], expected_context_epoch=conversation['context_epoch'])
     result = app.wait(task.id, 10)
@@ -158,7 +174,7 @@ def test_revoked_history_during_first_decision_stops_before_contextual_retrieval
 
     seen = install(model, understanding=revoke)
     retrieve = app._interaction.retrieve
-    app._interaction.retrieve = lambda query: (queries.append(query), retrieve(query))[1]
+    app._interaction.retrieve = lambda query, context: (queries.append(query), retrieve(query, context))[1]
     conversation = app.conversation_ensure_default()
     task = app.submit('终于解决了', conversation_id=conversation['id'], expected_context_epoch=conversation['context_epoch'])
     result = app.wait(task.id, 10)
@@ -219,7 +235,7 @@ def test_restart_restores_summary_and_does_not_rerun_understanding_for_pending_t
     reopened = create_application(settings)
     try:
         assert reopened.tasks.get(task.id).status == TaskStatus.AWAITING_INPUT
-        reopened._interaction.retrieve = lambda query: pytest.fail('续办不能重新检索替换原依据')
+        reopened._interaction.retrieve = lambda *args: pytest.fail('续办不能重新检索替换原依据')
         reopened.answer_task(task.id, '处理第一项', 'after-restart')
         assert reopened.wait(task.id, 10).status == TaskStatus.COMPLETED
         assert len(seen['understanding']) == 1

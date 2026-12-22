@@ -12,6 +12,7 @@ from .contracts import (
 )
 from .embedding import EmbeddingError, normalized_vector
 from .models import MemoryRecord
+from .recall import RecallBudget, TurnRecall, layer, rank_candidates
 
 # These are data fields, never authorization or executable policy.
 PROFILE_KEYS = frozenset({"preferred_name", "reply_language", "verbosity"})
@@ -166,7 +167,7 @@ def _record(item: MemoryItem, reasons: tuple[str, ...]) -> MemoryRecord:
     return MemoryRecord(
         json.dumps(evidence, ensure_ascii=False, separators=(",", ":")), kind=draft.kind,
         id=item.id, importance=draft.importance, confidence=draft.extraction_confidence,
-        created_at=item.recorded_at, task_id=item.source.task_id,
+        created_at=item.recorded_at, task_id=item.source.task_id, selected_by=reasons,
     )
 
 
@@ -271,8 +272,12 @@ class MemoryRetriever:
         """
         return self._retrieve(query, as_of=None, include_profiles=False)
 
+    def retrieve_turn(self, query: str, context: TurnRecall) -> RetrievalBundle:
+        """首次规划和补查共用同一轮候选筛选与有效性检查。"""
+        return self._retrieve(query, as_of=None, include_profiles=True, context=context)
+
     def _retrieve(self, query: str, *, as_of: datetime | None,
-                  include_profiles: bool) -> RetrievalBundle:
+                  include_profiles: bool, context: TurnRecall | None = None) -> RetrievalBundle:
         if not isinstance(query, str):
             raise MemoryError("Retrieval query must be text")
         if as_of is not None and (not isinstance(as_of, datetime) or as_of.utcoffset() is None):
@@ -286,10 +291,18 @@ class MemoryRetriever:
         # query-local data, never a cross-query cache: TTL, deletion and changes
         # made by another connection are observed again on every retrieval.
         terms = _terms(query)
+        # 只用同会话、允许交给本轮模型的最近用户原话提供弱线索。不会发起第二次向量查询。
+        previous = context.previous_request if context and len(query.strip()) <= 16 else ''
+        previous_terms = _terms(previous)
+
+        def matches(content: str) -> bool:
+            return (_score(query, terms, content) >= .25
+                    or bool(previous_terms and _score(previous, previous_terms, content) >= .25))
+
         def candidates():
             heads = getattr(self.repository, 'retrieval_heads', None)
             if heads is not None:
-                match = (lambda content: _score(query, terms, content) >= .25) if self.embedding is None else None
+                match = matches if self.embedding is None else None
                 return heads(include_profiles=include_profiles, lexical_match=match)
             return tuple(item for item in self.repository.list_items()
                          if item.status in (MemoryStatus.ACCEPTED, MemoryStatus.CANDIDATE, MemoryStatus.DISPUTED))
@@ -316,8 +329,18 @@ class MemoryRetriever:
                  if _eligible(item, now, include_local=not self.cloud, as_of=as_of)}
         if not include_profiles:
             indexed_rows = tuple(row for row in indexed_rows if row[0] in items)
+        layers: dict[str, str] = {}
+        if context:
+            layers = {key: layer(item, context, now) for key, item in items.items()}
+            items = {key: item for key, item in items.items() if layers[key]}
         profiles = _profile_ids(items) if include_profiles and as_of is None else set()
-        lexical = [(item.id, _lexical(query, item.draft.content)) for item in items.values()]
+        if context:
+            profiles = {key for key in profiles if layers[key] == 'knowledge'}
+            # 只接收已确认且无冲突的偏好，不让泛化检索重新带入旧版或冲突值。
+            items = {key: item for key, item in items.items() if not item.draft.profile_key or key in profiles}
+            if context.followup:
+                profiles = set()
+        lexical = [(item.id, _score(query, terms, item.draft.content)) for item in items.values()]
         lexical = sorted(((id_, score) for id_, score in lexical if score >= 0.25),
                          key=lambda pair: (-pair[1], pair[0]))
         semantic: list[tuple[str, float]] = []
@@ -348,26 +371,39 @@ class MemoryRetriever:
             except Exception:
                 semantic = []
                 warnings.append("semantic_failed: lexical retrieval only")
-        ranks: dict[str, float] = {}
-        reasons: dict[str, list[str]] = {}
-        for channel, ranked in (("lexical", lexical), ("semantic", semantic)):
-            for rank, (memory_id, _) in enumerate(ranked[:max(20, self.limit * 4)], 1):
-                ranks[memory_id] = ranks.get(memory_id, 0) + 1 / (60 + rank)
-                reasons.setdefault(memory_id, []).append(channel)
-        for memory_id in profiles & items.keys():
-            reasons.setdefault(memory_id, []).append("profile")
-            ranks.setdefault(memory_id, 0)
-
-        def priority(memory_id: str) -> tuple[float, ...]:
-            item = items[memory_id]
-            age_days = max(0.0, (now - item.recorded_at).total_seconds() / 86400)
-            activation = item.draft.importance * 2 ** (-age_days / max(item.draft.half_life_days, 0.001))
-            return (float(memory_id in profiles), ranks[memory_id], activation, item.recorded_at.timestamp())
+        order, reasons = rank_candidates(items, layers, profiles, lexical, semantic, self.limit, now)
+        if context:
+            direct = any(layers[key] in ('knowledge', 'episode', 'character_self')
+                         and ('lexical' in reasons[key] or 'semantic' in reasons[key]) for key in order)
+            if previous_terms and not direct:
+                scores = {key: _score(previous, previous_terms, item.draft.content)
+                          for key, item in items.items() if key not in reasons and layers[key] in ('knowledge', 'episode')}
+                for key in sorted((k for k in scores if scores[k] >= .25), key=lambda k: (-scores[k], k))[:5]:
+                    order.append(key)
+                    reasons[key] = ['previous_turn']
+                    layers[key] = 'previous_turn'
+            # 相关的自我理解先入选；普通对话最多额外补一条近期认识，设置页预览独立。
+            heads = getattr(self.repository, 'character_heads', None)
+            if (heads and context.role_id and not context.followup
+                    and not any(layers[k] == 'character_self' for k in order)):
+                for item in heads('character:' + context.role_id):
+                    if (layer(item, context, now) == 'character_self'
+                            and _eligible(item, now, include_local=not self.cloud, as_of=now)):
+                        items[item.id] = item
+                        layers[item.id] = 'character_self'
+                        order.append(item.id)
+                        reasons[item.id] = ['recent_self']
+                        break
 
         selected: list[MemoryRecord] = []
         revisions: list[tuple[str, int]] = []
-        used = 0
-        for memory_id in sorted(ranks, key=lambda key: tuple(-value for value in priority(key)) + (key,)):
+        budget = RecallBudget(self.limit, min(self.max_bytes, 65536) if context else self.max_bytes)
+        for memory_id in order:
+            lane = layers.get(memory_id, '')
+            if not budget.available(lane):
+                continue
+            if lane and lane not in reasons[memory_id]:
+                reasons[memory_id].append(lane)
             current = self.repository.get(memory_id)
             if (current is None or current.revision != items[memory_id].revision
                     or not _eligible(current, self.clock(), include_local=not self.cloud, as_of=as_of)):
@@ -375,13 +411,13 @@ class MemoryRetriever:
                 continue
             record = _record(current, tuple(reasons[memory_id]))
             size = len(record.content.encode("utf-8"))
-            if used + size > self.max_bytes:
-                warnings.append("memory_budget_omitted: complete evidence did not fit")
+            if not budget.admit(lane, size):
+                if budget.used + size > budget.max_bytes:
+                    warnings.append("memory_budget_omitted: complete evidence did not fit")
                 continue
             selected.append(record)
             revisions.append((memory_id, current.revision))
-            used += size
-            if len(selected) == self.limit:
+            if len(selected) == (min(self.limit + 3, 20) if context else self.limit):
                 break
         final_epoch = self.repository.epoch
         if final_epoch != epoch or any(
@@ -392,7 +428,7 @@ class MemoryRetriever:
             return RetrievalBundle(epoch=self.repository.epoch, warnings=tuple(dict.fromkeys(
                 warnings + ["memory_changed_during_retrieval: retry required"])))
         return RetrievalBundle(tuple(selected), tuple(revisions), epoch,
-                               tuple(dict.fromkeys(warnings)), used)
+                               tuple(dict.fromkeys(warnings)), budget.used)
 
 
 __all__ = ["MemoryRetriever", "profile_entries", "PROFILE_KEYS"]

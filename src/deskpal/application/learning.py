@@ -343,7 +343,8 @@ class FeedbackLearning:
                 items = tuple(item for item in snapshot_context['items']
                     if not (forgotten and item.get('kind') == 'conversation_summary')
                     and not any(kind == 'memory' and name in ids for kind, name, _ in _refs(item.get('refs', ()))))
-                self.app._humanization.renew_memory(task_id, '', 0, items)
+                from .recall import update_selection
+                self.app._humanization.renew_memory(task_id, '', 0, update_selection(items, removed=ids))
         self.app.core.release_memory(task_id, ids)
         # 先撤下依赖，再持久化后续快照；删除不能擦除实际聊天正文。
         with self.app.store.transaction() as db:

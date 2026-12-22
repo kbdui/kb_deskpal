@@ -3,6 +3,7 @@ import json
 from typing import Any
 
 from deskpal.memory.contracts import RetrievalBundle
+from deskpal.memory.recall import TurnRecall
 
 
 def _query(origin: dict, request: str) -> str:
@@ -26,14 +27,14 @@ def _query(origin: dict, request: str) -> str:
     return ' '.join([request] + [hint for hint in hints if isinstance(hint, str) and hint][:3])
 
 
-def prepare_perspective(interaction: Any, origin: dict, role_id: str, request: str):
-    bundle = interaction.retrieve(_query(origin, request))
+def prepare_perspective(interaction: Any, origin: dict, role_id: str, request: str, *, history=()):
     extra = []
     if origin['kind'] == 'plugin':
-        return bundle, extra
-    enrich = getattr(interaction.memory, 'with_character', None)
-    if enrich:
-        bundle = enrich(bundle, role_id)
+        return interaction.retrieve(request), extra
+    previous = ''
+    if origin['kind'] == 'user':
+        previous = next((row['content'] for row in reversed(history) if row.get('kind') == 'user_reference'), '')
+    bundle = interaction.retrieve(_query(origin, request), TurnRecall(role_id, previous[-256:]))
     if origin['kind'] == 'user':
         from deskpal.proactive.topics import related
         topics = related(interaction.persistence.store, request)

@@ -20,6 +20,7 @@ from .contracts import (
 )
 from .evaluation import PROFILE_KEYS, profile_hint, validate_draft
 from .models import MemoryKind, MemoryRecord
+from .recall import TurnRecall, character_self
 
 MAX_CONTENT_BYTES = 8000
 
@@ -99,6 +100,13 @@ class MemoryCoordinator:
             raise MemoryError("Retriever returned an invalid context bundle")
         return result
 
+    def retrieve_turn(self, query: str, context: TurnRecall) -> RetrievalBundle:
+        recall = getattr(self._get_retriever(), 'retrieve_turn', None)
+        if callable(recall):
+            return recall(query, context)
+        bundle = self.retrieve(query)
+        return bundle if context.followup else self.with_character(bundle, context.role_id)
+
     def with_character(self, bundle: RetrievalBundle, role_id: str) -> RetrievalBundle:
         """增补少量自我认识，与普通记忆共用版本、失效、来源和遗忘检查。"""
         from .retrieval import _eligible, _record
@@ -110,8 +118,7 @@ class MemoryCoordinator:
         seen = {key for key, _ in bundle.revisions}
         size = 0
         for item in heads("character:" + role_id):
-            if (item.id in seen or item.source.speaker_id != item.draft.subject
-                    or item.source.origin not in ("assistant_output", "character_reflection", "plugin_experience")
+            if (item.id in seen or not character_self(item, role_id)
                     or not _eligible(item, now, include_local=not self.cloud, as_of=now)):
                 continue
             record = _record(item, ("character_self",))
