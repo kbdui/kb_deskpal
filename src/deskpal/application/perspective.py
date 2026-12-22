@@ -15,7 +15,9 @@ def _query(origin: dict, request: str) -> str:
     if not isinstance(source, dict):
         return request
     work = source.get('work')
-    if isinstance(work, dict):
+    if isinstance(source.get('character_goal'), dict):
+        hints = [source['character_goal'].get(k) for k in ('title','motivation','success_criteria')]
+    elif isinstance(work, dict):
         hints = [work.get('criteria'), (work.get('topic') or {}).get('title') if isinstance(work.get('topic'), dict) else None]
     elif isinstance(source.get('topics'), list):
         hints = [t.get('title') for t in source['topics'][:3] if isinstance(t, dict)]

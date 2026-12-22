@@ -60,6 +60,9 @@ def save(app: Any, task_id: str, *, id: str = '', revision: int | None = None,
                        (data['attention_id'],))
             data['attention_id'] = None
         if due_at:
+            if db.execute("""SELECT 1 FROM character_goal WHERE topic_id=?
+                    AND status IN ('active','paused')""",(data['id'],)).fetchone():
+                raise ValueError('已有自主目标负责该主题的行动，请勿另排续想。')
             if policy == 'local_only' and app.config.llm.is_cloud:
                 raise ValueError('此主题仅限本地处理。')
             if data['status'] != 'active' or not data['next_action'].strip() or not app.config.proactive.enabled:
@@ -106,4 +109,18 @@ def reflection_basis(app: Any) -> tuple[str, str]:
                 db.execute("INSERT OR REPLACE INTO topic_visit VALUES(?,?)", (row['id'], app.proactive.clock().isoformat()))
                 if len(data['topics']) == 3:
                     break
+        # 轮流展示未结束的目标。用户暂停的目标不交给模型自行恢复。
+        cursor = app.proactive._meta('goal_visit_cursor')
+        goals = db.execute("""SELECT g.id,g.title,g.revision,g.status,g.next_action,
+            (SELECT a.due_at FROM character_goal_step s JOIN attention a ON a.id=s.attention_id
+             WHERE s.goal_id=g.id AND a.status='pending') AS due_at
+            FROM character_goal g WHERE g.status IN ('active','paused') AND NOT user_paused
+            AND use_policy='cloud_allowed' ORDER BY g.id<=?,g.id LIMIT 3""",(cursor,)).fetchall()
+        if goals:
+            app.proactive._meta('goal_visit_cursor',goals[-1]['id'])
+            data['character_goals'] = []
+            for goal in goals:
+                data['character_goals'].append(dict(goal))
+                if len(canonical(data).encode())>7900:
+                    data['character_goals'][-1] = {k:goal[k] for k in ('id','status','revision')}
     return canonical(data), 'cloud_allowed'

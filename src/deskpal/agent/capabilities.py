@@ -5,13 +5,14 @@ from typing import Any
 READ_ONLY_TOOLS = frozenset({"time", "echo", "read_text", "run_python", "analyze_table", "document_search", "document_classify",
     "read_document", "search_documents",
     "calendar_list", "calendar_events", "timer_list", "timer_events", "memory_search", "role_read", "task_list",
-    "notification_status", "attention_list", "tool_result_page", "topic_list", "work_history"})
+    "notification_status", "attention_list", "tool_result_page", "topic_list", "work_history", "character_goal_list"})
 WORKSPACE_EDITS = frozenset({"write_text", "python_to_file", "plot_chart", "create_document",
                              "document_copy", "document_move", "document_delete"})
 DESKTOP_USER = "用户从桌面提交"
 
 PROACTIVE_MANAGEMENT = frozenset({'attention_schedule', 'attention_update', 'attention_end',
-    'reflection_record', 'work_checkpoint', 'topic_save'})
+    'reflection_record', 'work_checkpoint', 'topic_save',
+    'character_goal_create', 'character_goal_update', 'character_goal_status'})
 BACKGROUND_TOOLS = READ_ONLY_TOOLS | PROACTIVE_MANAGEMENT
 
 
@@ -26,6 +27,15 @@ def planning_tools(core: Any, task_id: str) -> tuple[Any, ...]:
     channel_only = core._channels.channel_tools() if core._channels else frozenset()
     tools = tuple(spec for spec in tools if spec.name not in channel_only)
     if core._journal and core._journal.origin(task_id)['kind'] == 'proactive':
+        if core._channels:
+            from deskpal.proactive.pursuits import current
+            app = core._channels.app
+            with app.store.read_connection() as db:
+                if current(db, task_id):
+                    allowed = BACKGROUND_TOOLS - {'attention_schedule','attention_update','attention_end'}
+                    if app.workspace_edit_settings()['auto_edit_enabled']:
+                        allowed |= WORKSPACE_EDITS
+                    return tuple(spec for spec in tools if spec.name in allowed)
         return tuple(spec for spec in tools if spec.name != 'role_update' and
                      (spec.name in BACKGROUND_TOOLS or int(spec.permission_level) > 0))
     return tuple(spec for spec in tools if spec.name not in {'reflection_record', 'work_history'})

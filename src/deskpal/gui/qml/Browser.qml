@@ -7,7 +7,7 @@ ColumnLayout {
     readonly property string page:hub.route
     readonly property var config:({
         plans:[["upcoming","近期安排"],["ongoing","进行中"],["completed","已完成"]],
-        activity:[["pending","待处理"],["recent","近期记录"],["topics","持续主题"]],
+        activity:[["pending","待处理"],["recent","近期记录"],["topics","持续主题"],["pursuits","自主目标"]],
         memory:[["facts","事实与偏好"],["episodes","共同经历"],["buffer","待确认的理解"]],
         plugins:[["tools","能力目录"],["plugins","插件"]]
     })
@@ -37,6 +37,11 @@ ColumnLayout {
     function title(r) { return r.draft?.content||r.content||r.title||r.name||r.request||r.label||"未命名" }
     function time(r) { return desktop.date(r.start_at||r.due_at||r.updated_at||r.recorded_at||r.created_at||"") }
     function hint(r) {
+        if(r.category==="pursuit") {
+            let state=({active:"进行中",paused:r.user_paused?"你已暂停":"角色已暂停",completed:"已完成",abandoned:"已结束"})[r.status]
+            if(r.running)return "正在执行"
+            return state+" · "+(r.due_at?"下次行动 "+time(r):"更新于 "+time(r))
+        }
         if(r.category==="topic")return (r.origin==="character"?"角色兴趣":"用户委托")+" · "+(r.status==="active"?"关注中":stages[r.status])
         if(r.category==="work")return "第 "+r.stage+" 阶段 · "+(r.status==="pending"?"等待续办":stages[r.status])+"  "+time(r)
         if(key==="plugins") return (r.tool_ids||[]).length+" 项工具"
@@ -65,7 +70,7 @@ ColumnLayout {
         function onLifecycleChanged() { if(hub.lifecycle==="Ready") browser.refresh() }
         function onResult(kind,d) {
             if(kind==="clear") { browser.resultSet={}; browser.expandedGroups={}; browser.currentId=""; search.clear(); pluginDialog.close(); browser.token=0; return }
-            if(kind==="activity-changed" && browser.page==="activity") browser.fetch(0,true)
+            if(kind==="activity-changed" && browser.page==="activity") browser.fetch(browser.offset)
             if(kind==="tool") hub.info(d.display_name||d.name||"工具", (d.summary||d.description||"")+"\n\n"+(["按需使用","需要授权","需要额外确认"][d.permission_level]||"依工具配置决定")+"\n"+(d.parameter_fields||[]).map(p=>(p.label||p.name)+" · "+(p.required?"必填":"可选")).join("\n"))
             if(kind==="plugin") {
                 if(d._error || d.command_error) hub.toast(d.command_error||"插件读取失败")
@@ -95,7 +100,7 @@ ColumnLayout {
                 onClicked:{ browser.tabIndex=index; browser.fetch(0,true) } }
         }
         ComboBox {
-            visible:browser.page==="activity" && browser.tab!=="topics"; model:["全部","持续工作","主动联系","自主思考","后台复查"]
+            visible:browser.page==="activity" && ["pending","recent"].includes(browser.tab); model:["全部","持续工作","主动联系","自主思考","后台复查"]
             currentIndex:["all","work","chat","reflection","review"].indexOf(browser.category)
             onActivated:i=>{ browser.category=["all","work","chat","reflection","review"][i];browser.fetch(0,true) }
         }
@@ -118,7 +123,7 @@ ColumnLayout {
     }
     Item {
         Layout.fillHeight:true; Layout.fillWidth:true
-        Caption { anchors.centerIn:parent; visible:!browser.rows.length; text:browser.loading?"正在读取…":"暂无匹配的记录"; muted:true }
+        Caption { anchors.centerIn:parent; visible:!browser.rows.length; text:browser.loading?"正在读取…":browser.tab==="pursuits"?"角色还没有形成自主目标":"暂无匹配的记录"; muted:true }
         RowLayout {
             anchors.fill:parent; visible:browser.key!=="tools" && !!browser.rows.length; spacing:16
             ListView {
@@ -161,8 +166,16 @@ ColumnLayout {
                                 required property var modelData; text:modelData[0]
                                 onClicked:{
                                     let id=browser.selected.id, action=modelData[1]
-                                    if(action==="activity-stop" && browser.selected.category==="work")hub.confirm("停止续办","后续阶段将不再执行，已完成的操作会保留。",()=>hub.send(action,{id}))
+                                    let revision=browser.selected.revision
+                                    if(action==="pursuit-end")hub.confirm("结束自主目标","将停止「"+browser.selected.title+"」的后续行动。已有作品保留，结束后无法恢复该目标。",()=>hub.send(action,{id,revision}))
+                                    else if(action.startsWith("pursuit-"))hub.send(action,{id,revision})
+                                    else if(action==="activity-stop" && browser.selected.category==="work")hub.confirm("停止续办","后续阶段将不再执行，已完成的操作会保留。",()=>hub.send(action,{id}))
                                     else if(action==="activity-stop")hub.confirm("停止周期跟进","停止后不再安排后续周期。",()=>hub.send(action,{id}))
+                                    else if(action==="view-pursuit") {
+                                        let goalId=browser.selected.pursuit_id
+                                        browser.tabIndex=browser.tabs.findIndex(t=>t[0]==="pursuits")
+                                        browser.fetch(0,true); browser.currentId=goalId
+                                    }
                                     else if(action==="tools") {browser.plugin=id;browser.tabIndex=0;browser.fetch(0,true)}
                                     else hub.send(action,{id,tab:browser.tab})
                                 }
@@ -200,6 +213,10 @@ ColumnLayout {
         Button { text:"下一页"; enabled:!browser.loading && !!(browser.resultSet.has_more||browser.resultSet.next_cursor); onClicked:browser.fetch(browser.offset+browser.limit,true) }
     }
     function facts(r) {
+        if(r.category==="pursuit")return [["为什么想做",r.motivation],["完成条件",r.success_criteria],
+            ["最近进展",r.progress],["阶段进展",r.stage_progress],["最近决定",r.decision_reason],["已发起行动",r.runs+" 次"],
+            ["创作目录",r.workspace_changed?"工作区已更换，原作品仍在原目录中":r.creation_dir],
+            ["下一步",r.status==="active"?r.next_action:""],["行动时间",r.status==="active"&&!r.due_at&&!r.running?"暂无排期，可在自主思考时重新评估":""]].filter(v=>v[1])
         if(r.category==="topic")return [["关注原因",r.motivation],["当前理解",r.understanding],["进展",r.progress],
             ["仍在思考",r.question],["下一步设想",r.next_action],["已安排续想",desktop.date(r.due_at||"")]].filter(v=>v[1])
         if(r.category==="work")return [["来源",r.work_origin],["关联主题",r.topic],["验收条件",r.criteria],
@@ -214,9 +231,11 @@ ColumnLayout {
             ["已发送",r.message?.text],["事件源",r.event_sources?.map(v=>v.name||v.id||v).join("、")]].filter(v=>v[1])
     }
     function operations(r) {
+        if(r.category==="pursuit")return ["active","paused"].includes(r.status)?
+            [r.status==="active"?["暂停目标","pursuit-pause"]:["恢复目标","pursuit-resume"],["结束目标","pursuit-end"]]:[]
         if(page==="plans")return [[tab==="upcoming"?"在聊天中调整":"查看原会话","plan-chat"]]
         if(page==="memory")return r.source?.session_id?[["查看来源聊天","memory-chat"]]:[]
-        if(page==="activity")return [[r.source&&"来源聊天","activity-source"],[r.message&&"已发消息","activity-message"],[r.stop_status&&(r.category==="work"?"停止续办":"停止周期跟进"),"activity-stop"],[r.adjustable&&"在聊天中调整","activity-adjust"]].filter(v=>v[0])
+        if(page==="activity")return [[r.pursuit_id&&r.status==="pending"&&"查看自主目标","view-pursuit"],[r.source&&"来源聊天","activity-source"],[r.message&&"已发消息","activity-message"],[r.stop_status&&(r.category==="work"?"停止续办":"停止周期跟进"),"activity-stop"],[r.adjustable&&"在聊天中调整","activity-adjust"]].filter(v=>v[0])
         return [[r.page_title,"plugin-page"],["查看工具","tools"]].filter(v=>v[0])
     }
     Dialog {

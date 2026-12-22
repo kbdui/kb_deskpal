@@ -180,6 +180,11 @@ class DesktopFacade:
             return app.proactive.reflection_settings()
         if operation == "reflection_settings_save":
             return app.proactive.set_reflection_settings(**args)
+        if operation == 'character_goal_control':
+            from deskpal.proactive.pursuits import control
+            app._ready()
+            self._command(args)
+            return control(app, **args)
         if operation == 'attention_end':
             app._ready()
             self._command(args)

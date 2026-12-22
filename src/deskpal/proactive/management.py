@@ -33,6 +33,7 @@ def active(coordinator: 'ProactiveCoordinator', offset: int = 0, query: str = ''
         with coordinator.store.read_connection() as db:
             coordinator.store.check_privacy(db)
             rows = db.execute("""SELECT * FROM attention WHERE status IN ('pending','running','blocked') AND goal<>''
+                AND source_key NOT LIKE 'pursuit:%'
                 AND (instr(lower(goal),lower(?)) OR instr(lower(basis),lower(?)))
                 ORDER BY due_at,id LIMIT 16 OFFSET ?""", (query.strip(), query.strip(), offset)).fetchall()
         for raw in rows:
@@ -130,6 +131,8 @@ def change(coordinator: 'ProactiveCoordinator', task_id: str, *, user: bool, end
     if not raw or raw['status'] not in {'pending', 'running', 'blocked'}:
         raise AttentionConflict('未找到仍在关注的对应事项，没有执行修改。')
     row = dict(raw)
+    if row['source_key'].startswith('pursuit:'):
+        raise AttentionConflict('请通过自主目标管理该事项。')
     with coordinator.store.read_connection() as db:
         if db.execute('SELECT 1 FROM work_checkpoint WHERE attention_id=?', (row['id'],)).fetchone():
             if not end or not user:

@@ -4,6 +4,7 @@ from typing import Any
 
 from deskpal.agent.capabilities import DESKTOP_USER
 from deskpal.work import resources
+from . import pursuits
 from deskpal.workflow.models import WorkflowBlocked
 
 
@@ -26,7 +27,14 @@ def checkpoint(app: Any, task_id: str, progress: str, remaining: str, *,
         origin = (work['origin'] if work else 'desktop' if source == dict(kind='user', basis=DESKTOP_USER)
                   else 'user' if source['kind'] == 'user' else 'character')
         desktop = origin == 'desktop'
-        if not desktop and (not app.config.proactive.enabled or not app.notification_policy.allowed('chat')):
+        goal = pursuits.current(db, task_id)
+        if goal:
+            if (goal['status']!='active' or goal['revision'] != goal['scheduled_revision']
+                    or (topic_id and topic_id!=goal['topic_id'])):
+                raise ValueError('自主目标已变化或已登记下一步。')
+            criteria = goal['success_criteria']
+            topic_id = goal['topic_id'] or ''
+        if not desktop and not goal and (not app.config.proactive.enabled or not app.notification_policy.allowed('chat')):
             raise ValueError('主动跟进已关闭，无法登记续办。')
         if not db.execute("""SELECT 1 FROM task t JOIN turn_ref r ON r.task_id=t.id JOIN conversation c
                 ON c.id=r.conversation_id AND c.context_epoch=r.epoch WHERE t.id=? AND t.use_policy='cloud_allowed'
@@ -54,6 +62,9 @@ def checkpoint(app: Any, task_id: str, progress: str, remaining: str, *,
             identity = app.proactive.offer(key='work:' + task_id, method='work', goal=remaining,
                 basis=reason, refs=[dict(kind='dialogue_turn', id=root + ':user', revision=turn['sequence'])],
                 due_at=(now + timedelta(seconds=60)).isoformat(), expires_at=(now + timedelta(days=6)).isoformat())
+        elif goal:
+            identity = pursuits.schedule(app,db,goal,task_id,
+                due_at=(now+timedelta(hours=1)).isoformat(), remaining=remaining)
         else:
             identity = app.proactive.schedule(task_id, remaining, reason, now.isoformat())
         if not work:

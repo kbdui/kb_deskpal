@@ -34,6 +34,8 @@ class ToolPolicy:
         if context is None:
             if call.name in self.host.channel_tools():
                 raise ChannelDenied('这项能力仅供对应插件的已授权渠道使用，未执行。')
+            from deskpal.proactive.pursuits import check_action
+            check_action(self.host.app, task_id, call)
             return None  # 原本机授权机制。
         runtime = self.host.runtime(context)
         if not runtime.allowed(context, call):

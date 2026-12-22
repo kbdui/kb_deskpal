@@ -19,7 +19,8 @@ def capture(db, attention: str, task: str) -> None:
     db.execute("""INSERT INTO work_resource SELECT ?,'receipt',id FROM attempt
         WHERE task_id=? AND status IN ('Succeeded','Failed') AND json_extract(result,'$.outcome')='known'
         AND json_extract(result,'$.tool_name') NOT IN ('tool_result_page','work_history','work_checkpoint',
-            'memory_search','role_read','topic_list','attention_list','task_list','reflection_record')""",
+            'memory_search','role_read','topic_list','attention_list','task_list','reflection_record',
+            'character_goal_list','character_goal_create','character_goal_update','character_goal_status')""",
         (attention, task))
     db.executemany("INSERT INTO work_resource VALUES(?,'artifact',?)",
                    [(attention, item['id']) for item in workspace_files(db, task)])

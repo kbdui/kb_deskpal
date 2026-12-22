@@ -117,9 +117,14 @@ def _instruction(*, origin: str, initial: bool, observation: Mapping[str, Any] |
     if has_unorganized:
         parts.append('unorganized_materials 是此前暂缓整理的资料；有值得整理的内容可纳入本次判断。\n')
     if origin == 'user':
+        parts.append('交流中自然生发的长期兴趣可用 topic_save 保存。确实想付诸行动才用 character_goal_create，先查已有自主目标。区分自己的追求与用户委托，勿把用户任务转给自主目标。\n')
         parts.extend((USER_DECISION, MEMORY_REQUEST_FORMAT, '目标不清先查，仍不清楚就询问，不提交记忆请求。\n'))
     elif origin == 'proactive':
         parts.append(PROACTIVE_DECISION)
+        parts.append('结合自身经历自由决定是否探索。可用 character_goal_list 核对自己的目标，值得投入才创建，不必每次找事做。'
+                     'character_goals 是已有追求摘要，到期前不要重复排期。character_goal 是本次自主目标，read_goal_first 时先按 id 查全。'
+                     '仅在 creation_dir 内创作，用真实结果评估。需要跨阶段资料时单独 work_checkpoint，否则用 character_goal_update 记录进展及下一步，或 character_goal_status 暂停、完成、放弃。'
+                     '两种续办方式只选一种，不另排同一行动。新认识可 reflection_record 并按需整理记忆。没有值得说的内容就 quiet。\n')
     elif origin == 'plugin':
         parts.append('按渠道规则交付；结束用 quiet（reply=""）或 answer，不用 clarify 等待桌面用户。\n')
     else:

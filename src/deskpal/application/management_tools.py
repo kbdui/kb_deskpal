@@ -94,6 +94,12 @@ class ManagementTool:
                 raise ValueError('Current task is already executing')
             result = app.pause_task(target, command) if self.name == 'task_pause' else app.continue_task(target, command)
             output = dict(task_id=result.id, status=result.status.value, pause_control=app.task_control.snapshot(target))
+        elif self.name.startswith('character_goal_'):
+            from deskpal.proactive import pursuits
+            try:
+                output = pursuits.execute(app, context.task_id, self.name, **arguments)
+            except attention.AttentionConflict as exc:
+                return ToolResult(False, error=str(exc), tool_name=self.name)
         elif self.name == 'work_checkpoint':
             from deskpal.proactive.continuation import checkpoint
             output = checkpoint(app, context.task_id, **arguments)
@@ -131,7 +137,20 @@ def management_tools(app: Any) -> tuple[ManagementTool, ...]:
     text = {"type": "string", "minLength": 1, "maxLength": 8192}
     identity = {"type": "string", "minLength": 1, "maxLength": 200}
     revision = {"type": "integer", "minimum": 1}
+    goal_text = {'type':'string', 'minLength':1, 'maxLength':300}
+    goal_fields = dict(title=identity, motivation=goal_text, success_criteria=goal_text, next_action=goal_text)
+    target = dict(id=identity, revision=revision, decision_reason=goal_text)
     return (
+        ManagementTool(app, 'character_goal_list', '查看自主目标，默认进行中。按 id 可核对单个目标。',
+            {'id':identity, 'status':{'type':'string','enum':['active','paused','completed','abandoned']},
+             'offset':{'type':'integer','minimum':0}}, []),
+        ManagementTool(app, 'character_goal_create', '形成自己的目标，可关联角色 topic_id。due_at 带时区，30天内，默认一天后。勿替用户委托登记。',
+            dict(goal_fields, topic_id=identity, due_at=identity), list(goal_fields)),
+        ManagementTool(app, 'character_goal_update', '根据真实结果记录 progress、调整目标。重新安排下一步，due_at 默认一天后。勿与 work_checkpoint 重复安排。',
+            dict(target, **goal_fields, progress=goal_text, due_at=identity), list(target)),
+        ManagementTool(app, 'character_goal_status', '暂停、恢复、完成或放弃自主目标。完成须在 progress 写明实际成果。仅恢复时可指定 due_at。',
+            dict(target, status={'type':'string','enum':['paused','active','completed','abandoned']},
+                 progress=goal_text, due_at=identity), [*target,'status']),
         ManagementTool(app, 'work_checkpoint', '确需分阶段时单独登记已有进展 progress、下一步 remaining。首次可给验收条件 criteria 和已有 topic_id。成功收尾后自动回原会话，权限重新检查。不要用于周期或普通回访。',
             {**{name: {'type':'string','minLength':1,'maxLength':700} for name in ('progress','remaining')},
              'criteria':{'type':'string','minLength':1,'maxLength':300}, 'topic_id':identity}, ['progress','remaining']),

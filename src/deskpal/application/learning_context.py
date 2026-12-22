@@ -56,7 +56,8 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
             use_policy=source.get('use_policy', context.use_policy), created_at=historical_task.created_at.isoformat() if historical_task else created_at)
         refs.append(ref)
     for index, observation in enumerate(observations):
-        if observation.get('tool_name') in {'reflection_record', 'attention_list', 'topic_list', 'work_history',
+        if observation.get('tool_name') in {'character_goal_list','character_goal_create','character_goal_update',
+                                            'character_goal_status','reflection_record', 'attention_list', 'topic_list', 'work_history',
                                             'tool_result_page', 'work_checkpoint'}:
             continue  # 思考成果和关注清单独立读取，不把旧计划当成新事实。
         content = json.dumps(observation, ensure_ascii=False, allow_nan=False)
@@ -157,6 +158,10 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
                 ORDER BY s.number DESC LIMIT 1""", (task_id, task_id)).fetchone()
             if row:
                 payload['work'] = dict(row)
+            from deskpal.proactive.pursuits import current
+            goal = current(db, task_id)
+            if goal and (goal['use_policy']=='cloud_allowed' or learning.app._interaction.allow_restricted):
+                payload['character_goal'] = {k:goal[k] for k in ('title','motivation','status','progress','decision_reason')}
     if management:
         payload['memory_requests'] = management
     rejections = learning.app.journal.rejected_authorizations(task_id)

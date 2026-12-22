@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from .scheduler import settle_runs
+from . import pursuits
 from deskpal.tasks.models import TaskStatus
 from deskpal.workflow.models import WorkflowBlocked
 from deskpal.workflow.store import canonical
@@ -106,6 +107,8 @@ class ProactiveCoordinator:
                 if json.loads(old[0]) != result: raise WorkflowBlocked('Command identity already used')
                 return result
             row = db.execute('SELECT status,repeat_hours FROM attention WHERE id=?', (id,)).fetchone()
+            if db.execute("SELECT 1 FROM character_goal_step WHERE attention_id=?", (id,)).fetchone():
+                raise WorkflowBlocked('请在自主目标中暂停或结束。')
             if row is None or row['status'] != expected_status or (expected_status == 'running' and row['repeat_hours'] is None):
                 raise WorkflowBlocked('关注状态已变化，请重新读取；正在执行的任务请使用任务控制。')
             db.execute("UPDATE attention SET status='ended' WHERE id=?", (id,))
@@ -119,7 +122,8 @@ class ProactiveCoordinator:
             raise ValueError('Invalid attention')
         due = now if due_at is None else datetime.fromisoformat(due_at)
         end = now + timedelta(days=2) if expires_at is None else datetime.fromisoformat(expires_at)
-        window = timedelta(days=7)
+        pursuit = method=='reflection' and isinstance(key,str) and key.startswith('pursuit:')
+        window = timedelta(days=37 if pursuit else 7)
         if repeat_hours is not None:
             if method != 'review' or type(repeat_hours) is not int or not 1 <= repeat_hours <= 720:
                 raise ValueError('Recurring follow-ups require chat mode and an interval of 1–720 hours')
@@ -133,7 +137,7 @@ class ProactiveCoordinator:
                     or not isinstance(ref['id'], str) or not 1 <= len(ref['id']) <= 200
                     or type(ref['revision']) is not int or ref['revision'] < 1):
                 raise ValueError('Invalid attention reference')
-        if not refs or len(refs) > 16 or len(canonical(refs).encode()) > 8192:
+        if (not refs and not pursuit) or len(refs) > 16 or len(canonical(refs).encode()) > 8192:
             raise ValueError('Attention requires bounded real sources')
         identity = uuid4().hex
         with self.store.transaction() as db:
@@ -242,6 +246,8 @@ class ProactiveCoordinator:
         if (row['method'] != 'work' and row['method'] not in self.triggers) or (row['repeat_hours'] is None and self.clock() >= datetime.fromisoformat(row['expires_at'])):
             return False
         with self.store.read_connection() as db:
+            if row['source_key'].startswith('pursuit:') and not pursuits.valid(self.app, db, row):
+                return False
             if self.app.config.llm.is_cloud and db.execute(
                     "SELECT 1 FROM interest_topic WHERE attention_id=? AND use_policy='local_only'", (row['id'],)).fetchone():
                 return False
@@ -560,6 +566,8 @@ class ProactiveCoordinator:
                 return None
             conversation = tuple(root)
             basis = resources.basis(db, work)
+        if item['source_key'].startswith('pursuit:'):
+            basis, use_policy = pursuits.basis(db, item['id'], basis if work else '')
         key = key_prefix + ':' + item['id'] + ':' + str(item['attempts'])
         if item['repeat_hours'] is not None:
             key += ':' + item['due_at']
@@ -694,9 +702,17 @@ class ProactiveCoordinator:
             due = self._meta('reflection_next') if settings['free_enabled'] else ''
             if settings['free_enabled'] and not due:
                 self._meta('reflection_next', (now + interval).isoformat())
-            row = db.execute("SELECT * FROM attention WHERE method='reflection' AND status='pending' AND due_at<=? ORDER BY due_at,id LIMIT 1", (now.isoformat(),)).fetchone()
+            row = db.execute("""SELECT a.* FROM attention a WHERE method='reflection' AND status='pending'
+                AND due_at<=? AND NOT EXISTS (SELECT 1 FROM character_goal_step s JOIN task t ON t.id=s.source_task
+                WHERE s.attention_id=a.id AND t.status NOT IN ('Completed','Failed','Cancelled','Uncertain','NeedsReview'))
+                ORDER BY due_at,id LIMIT 1""", (now.isoformat(),)).fetchone()
             if row:
                 item = self._refresh_due_sources(dict(row))
+                if db.execute("""SELECT 1 FROM character_goal_step s JOIN task t ON t.id=s.source_task
+                        WHERE s.attention_id=? AND (t.scrubbed OR t.cancel_requested OR t.status!='Completed')""",
+                        (item['id'],)).fetchone():
+                    db.execute("UPDATE attention SET status='invalidated' WHERE id=?", (item['id'],))
+                    return False
                 if not self.valid(item):
                     db.execute("UPDATE attention SET status='invalidated' WHERE id=?", (item['id'],))
                     return False

@@ -13,7 +13,7 @@ RowLayout {
         scroll.contentItem.contentY=0
         if(hub.route!=="settings")return
         if(hub.lifecycle!=="Ready") return
-        let keys={role:["role","role_profiles"],model:["model_connection"],appearance:["startup"],notifications:["policy"],proactive:["reflection"],mobile:["mobile"],data:["role_profiles"]}
+        let keys={role:["role","role_profiles"],model:["model_connection"],appearance:["startup"],notifications:["policy"],proactive:["reflection","settings"],mobile:["mobile"],data:["role_profiles"]}
         for(let key of keys[hub.setting]||[]) hub.load(key)
     }
     Connections {

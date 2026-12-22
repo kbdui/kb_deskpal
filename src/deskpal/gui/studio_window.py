@@ -878,8 +878,9 @@ class StudioWindow(StudioChatSurface):
             self._plugin(action, args)
         elif action in {"plan-chat", "memory-chat", "event"}:
             self._linked_action(action, args)
-        elif action in {"activity-source", "activity-message", "activity-adjust", "activity-stop"}:
-            self._activity_action(action, args.get("id"))
+        elif action in {"activity-source", "activity-message", "activity-adjust", "activity-stop",
+                        "pursuit-pause", "pursuit-resume", "pursuit-end"}:
+            self._activity_action(action, args.get("id"), args.get("revision"))
         elif action == "asset-pick":
             self._asset_pick(args.get("key"))
         elif action == "pet-slot" and args.get("key") in PET_EXPRESSIONS:
@@ -997,7 +998,7 @@ class StudioWindow(StudioChatSurface):
                 return
         if key == "activity":
             category = args.get("category", "all")
-            if tab not in ("pending", "recent", "topics") or category not in ("all", "chat", "reflection", "review", "work"):
+            if tab not in ("pending", "recent", "topics", "pursuits") or category not in ("all", "chat", "reflection", "review", "work"):
                 return
             operation = "proactive_activity"
             params = {"tab": tab, "category": category, "offset": offset, "limit": limit}
@@ -1277,13 +1278,27 @@ class StudioWindow(StudioChatSurface):
             else:
                 self.navigate("task", identity)
 
-    def _activity_action(self, action: str, identity: Any) -> None:
+    def _activity_action(self, action: str, identity: Any, revision: int | None = None) -> None:
         if not isinstance(identity, str):
             return
         item = next((row for row in self._data.get("activity", {}).get("items", []) if row.get("id") == identity), None)
         if item is None:
             return
-        if action in {"activity-source", "activity-message"}:
+        if action.startswith("pursuit-"):
+            if item.get("category") != "pursuit" or revision != item.get("revision"):
+                self._toast("目标已变化，请刷新后重试。")
+                return
+            status = {"pursuit-pause":"paused", "pursuit-resume":"active", "pursuit-end":"abandoned"}[action]
+
+            def changed(data: dict) -> None:
+                if "_error" not in data:
+                    self._toast({"paused":"已暂停自主目标。", "active":"已恢复目标并安排后续行动。",
+                                 "abandoned":"已结束目标，已有作品保留。"}[status])
+                self.port.publish("activity-changed", {})
+
+            self.operations.send("character_goal_control", {"id":identity,"revision":revision,"status":status},
+                                 changed, mutation=True)
+        elif action in {"activity-source", "activity-message"}:
             link = item.get("source" if action == "activity-source" else "message")
             if link and link.get("conversation_id"):
                 self.open_conversation(link["conversation_id"], link.get("task_id"))

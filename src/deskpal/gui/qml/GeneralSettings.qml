@@ -45,9 +45,13 @@ ColumnLayout {
     }
     Panel {
         visible:hub.setting==="proactive"; enabled:!!general.thinking.interval_hours
+        Caption {
+            visible:hub.dataSets.settings?.proactive_enabled===false
+            text:"主动行为总开关已关闭。请在配置文件的 [proactive] 下设置 enabled = true 后重启。实验版配置位于 .explore/config.toml。"
+        }
         SettingRow { title:"开启自由思考"; help:"由角色在空闲时选择主题"; Switch { id:free; checked:!!general.thinking.free_enabled } }
         SettingRow { title:"思考间隔（小时）"; help:"更改后重新计时"; SpinBox { id:interval; from:1; to:168; editable:true; value:general.thinking.interval_hours||1; wheelEnabled:false } }
-        SettingRow { title:"24 小时内次数上限"; help:"含已安排的继续思考"; SpinBox { id:daily; from:1; to:24; editable:true; value:general.thinking.daily_limit||1; wheelEnabled:false } }
+        SettingRow { title:"24 小时内次数上限"; help:"自由思考、续想和自主目标行动共用额度。关闭自由思考仍可执行已排期的目标。"; SpinBox { id:daily; from:1; to:24; editable:true; value:general.thinking.daily_limit||1; wheelEnabled:false } }
         Button { text:"保存"; highlighted:true; Layout.alignment:Qt.AlignRight; onClicked:hub.send("reflection-settings-save",{free_enabled:free.checked,interval_hours:interval.value,daily_limit:daily.value}) }
     }
     Panel {

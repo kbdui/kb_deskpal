@@ -474,6 +474,10 @@ class PersistentTaskManager:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             conn.execute("DELETE FROM companion_effect_outbox WHERE task_id=?", (task_id,))
+            conn.execute("""UPDATE attention SET goal='',basis='',refs='[]',status='cancelled'
+                WHERE id IN (SELECT s.attention_id FROM character_goal_step s JOIN character_goal g ON g.id=s.goal_id
+                WHERE g.source_task=? OR g.last_task=? OR s.source_task=?)""", (task_id, task_id, task_id))
+            conn.execute("DELETE FROM character_goal WHERE source_task=? OR last_task=?", (task_id, task_id))
             conn.execute("DELETE FROM interest_topic WHERE source_task=?", (task_id,))
             self._clear_stages(conn, task_id)
             conn.execute("UPDATE attention SET goal='',basis='',refs='[]',status='cancelled' WHERE task_id=? OR id IN (SELECT a.id FROM attention a,json_each(a.refs) r WHERE json_extract(r.value,'$.id') IN (?,?))", (task_id, task_id+":user", task_id+":assistant"))

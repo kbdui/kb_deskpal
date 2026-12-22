@@ -38,9 +38,9 @@ READ_OPERATIONS = frozenset({"attentions", "notification_policy", "conversation_
                              "bindings", "proposals", "proposal", "settings", "notification_feed",
                              "notification_validate", "presentation", "companion",
                              "conversation_snapshot", "interaction_snapshot", "cleanup_status", "learning_records", "workspace_status",
-                             "reflection_settings", "model_connection_settings", "role_profiles",
+                             "proactive_activity", "reflection_settings", "model_connection_settings", "role_profiles",
                              "workspace_chart_preview"})
-CONTROL_OPERATIONS = frozenset({"task_pause", "task_continue", "notification_control", "notification_quiet", "task_append_requirement", "task_answer", "conversation_clear", "conversation_delete", "cancel", "reject_tools", "diagnostics", "request_forget", "attention_end"})
+CONTROL_OPERATIONS = frozenset({"task_pause", "task_continue", "notification_control", "notification_quiet", "task_append_requirement", "task_answer", "conversation_clear", "conversation_delete", "cancel", "reject_tools", "diagnostics", "request_forget", "attention_end", "character_goal_control"})
 PRIVACY_ACTIONS = frozenset({"forget", "correct", "accept", "reject"})
 MAX_PENDING = 32
 MAX_PARAMETERS_BYTES = 131072

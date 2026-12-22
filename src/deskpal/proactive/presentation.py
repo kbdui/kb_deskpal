@@ -115,10 +115,14 @@ def _source_chat(db: sqlite3.Connection, refs: str) -> dict[str, Any] | None:
 
 def _enrich(db: sqlite3.Connection, item: dict[str, Any], changed_reviews: set[str]) -> bool:
     if item.get('attention_id'):
-        row = db.execute("SELECT basis,refs FROM attention WHERE id=? AND goal<>''", (item['attention_id'],)).fetchone()
+        row = db.execute("""SELECT a.basis,a.refs,s.goal_id FROM attention a
+            LEFT JOIN character_goal_step s ON s.attention_id=a.id WHERE a.id=? AND a.goal<>''""",
+            (item['attention_id'],)).fetchone()
         if row is None:
             return False
         item.update(reason=row['basis'][:500], source=_source_chat(db, row['refs']))
+        if row['goal_id']:
+            item.update(pursuit_id=row['goal_id'], adjustable=False, stop_status=None)
         if item['category'] == 'work':
             details = db.execute("""SELECT w.origin,w.criteria,s.number,s.progress,i.title AS topic,
                 (SELECT count(*) FROM work_resource r WHERE r.attention_id=s.attention_id AND r.kind='receipt') AS receipts
@@ -172,9 +176,15 @@ def _enrich(db: sqlite3.Connection, item: dict[str, Any], changed_reviews: set[s
 
 def activity_page(app: 'ApplicationService', *, tab: str = 'pending', category: str = 'all',
                   offset: int = 0, limit: int = 12) -> dict[str, Any]:
-    if (tab not in ('pending', 'recent', 'topics') or category not in ('all', 'chat', 'reflection', 'review', 'work')
+    if (tab not in ('pending', 'recent', 'topics', 'pursuits') or category not in ('all', 'chat', 'reflection', 'review', 'work')
             or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50):
         raise ValueError('Invalid proactive activity page')
+    if tab == 'pursuits':
+        from .pursuits import page
+        result = page(app, desktop=True, offset=offset, limit=limit)
+        if not app.config.proactive.enabled:
+            result['conditions'] = {'reflection':'disabled'}
+        return result
     if tab == 'topics':
         with app.store.read_connection() as db:
             app.store.check_privacy(db)
