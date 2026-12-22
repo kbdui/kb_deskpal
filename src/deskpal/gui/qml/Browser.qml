@@ -214,7 +214,7 @@ ColumnLayout {
     }
     function facts(r) {
         if(r.category==="pursuit")return [["为什么想做",r.motivation],["完成条件",r.success_criteria],
-            ["最近进展",r.progress],["阶段进展",r.stage_progress],["最近决定",r.decision_reason],["已发起行动",r.runs+" 次"],
+            ["最近进展",r.progress],["阶段进展",r.stage_progress],["最近决定",r.decision_reason],["完成依据",r.completion?[r.completion.status,r.completion.tool,r.completion.path].filter(Boolean).join(" · "):""],["已发起行动",r.runs+" 次"],
             ["创作目录",r.workspace_changed?"工作区已更换，原作品仍在原目录中":r.creation_dir],
             ["下一步",r.status==="active"?r.next_action:""],["行动时间",r.status==="active"&&!r.due_at&&!r.running?"暂无排期，可在自主思考时重新评估":""]].filter(v=>v[1])
         if(r.category==="topic")return [["关注原因",r.motivation],["当前理解",r.understanding],["进展",r.progress],

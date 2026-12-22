@@ -51,7 +51,7 @@ ColumnLayout {
         }
         SettingRow { title:"开启自由思考"; help:"由角色在空闲时选择主题"; Switch { id:free; checked:!!general.thinking.free_enabled } }
         SettingRow { title:"思考间隔（小时）"; help:"更改后重新计时"; SpinBox { id:interval; from:1; to:168; editable:true; value:general.thinking.interval_hours||1; wheelEnabled:false } }
-        SettingRow { title:"24 小时内次数上限"; help:"自由思考、续想和自主目标行动共用额度。关闭自由思考仍可执行已排期的目标。"; SpinBox { id:daily; from:1; to:24; editable:true; value:general.thinking.daily_limit||1; wheelEnabled:false } }
+        SettingRow { title:"24 小时内次数上限"; help:"与自主行动共用上限，尽量保留一次自由思考。上限为一次时轮流安排。关闭自由思考仍可执行已排期的目标。"; SpinBox { id:daily; from:1; to:24; editable:true; value:general.thinking.daily_limit||1; wheelEnabled:false } }
         Button { text:"保存"; highlighted:true; Layout.alignment:Qt.AlignRight; onClicked:hub.send("reflection-settings-save",{free_enabled:free.checked,interval_hours:interval.value,daily_limit:daily.value}) }
     }
     Panel {

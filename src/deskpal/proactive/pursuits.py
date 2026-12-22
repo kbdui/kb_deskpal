@@ -49,6 +49,14 @@ def page(
             row['next_action'] = row.pop('scheduled_action') or row['next_action']
             if row.pop('use_policy') != 'cloud_allowed' and task_id:
                 app._humanization.tighten_policy(task_id, observed=True)
+            if row['status'] == 'completed':
+                receipt = db.execute("""SELECT json_extract(a.result,'$.output.completion') FROM attempt a
+                    JOIN character_goal g ON g.last_task=a.task_id
+                    WHERE g.id=? AND a.status='Succeeded' AND json_extract(a.result,'$.output.id')=g.id
+                    AND json_extract(a.result,'$.tool_name')='character_goal_status'
+                    AND json_extract(a.result,'$.output.revision')=g.revision""", (row['id'],)).fetchone()
+                import json
+                row['completion'] = json.loads(receipt[0]) if receipt and receipt[0] else dict(status='成果待核实')
             if desktop:
                 row['category'] = 'pursuit'
                 row['creation_dir'] = directory(row['id'])
@@ -118,6 +126,9 @@ def execute(app, task_id: str, name: str, **args) -> dict:
 
 def _save(app, db, task_id, policy, name, *, id='', revision=None, due_at='', **fields):
     now = app.proactive.clock().isoformat()
+    mode = fields.pop('completion_kind', '')
+    if mode and fields.get('status') != 'completed':
+        raise AttentionConflict('仅完成目标时可给出成果类型。')
     if any(not v.strip() for v in fields.values()):
         raise AttentionConflict('目标内容不能为空。')
     fields = {k: v.strip() for k, v in fields.items()}
@@ -190,6 +201,9 @@ def _save(app, db, task_id, policy, name, *, id='', revision=None, due_at='', **
         result['due_at'] = db.execute('SELECT due_at FROM attention WHERE id=?', (step,)).fetchone()[0]
     else:
         _retire(db, data['id'])
+        if data['status'] == 'completed':
+            from .portfolio import completion
+            result['completion'] = completion(db, data['id'], task_id, mode, directory(data['id']))
     return result
 
 

@@ -115,6 +115,7 @@ def test_restart_muted_checkpoint_and_self_evaluation(host):
                 revision=1,
                 status='completed',
                 decision_reason='已读过初稿',
+                completion_kind='creation',
                 progress='第一幕初稿已完成',
             ),
             LLMResponse('{"action":"quiet","reply":"","organize_memory":true}'),
@@ -122,6 +123,8 @@ def test_restart_muted_checkpoint_and_self_evaluation(host):
         results = scheduled(app, clock, 3601)
         assert len(results) == 4 and all(r.success for r in results), results
         assert model.feedback[-1]['character_goal']['status'] == 'completed'
+        completed, = pursuits.page(app, status='completed')['items']
+        assert completed['completion']['path'] == path and completed['completion']['tool'] == 'write_text'
         with app.store.read_connection() as db:
             followup = db.execute("SELECT task_id FROM attention_run WHERE attention_id=?",
                                   (stage.output['id'],)).fetchone()

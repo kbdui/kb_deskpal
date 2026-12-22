@@ -719,6 +719,20 @@ class ProactiveCoordinator:
                 AND due_at<=? AND NOT EXISTS (SELECT 1 FROM character_goal_step s JOIN task t ON t.id=s.source_task
                 WHERE s.attention_id=a.id AND t.status NOT IN ('Completed','Failed','Cancelled','Uncertain','NeedsReview'))
                 ORDER BY due_at,id LIMIT 1""", (now.isoformat(),)).fetchone()
+            # 排定工作不重置自由思考的时钟。最后一份额度尽量留给本窗口尚未发生的探索。
+            free_due = bool(due and now >= datetime.fromisoformat(due))
+            last_free = self._meta('last_free_reflection')
+            remaining = settings['daily_limit'] - len(stamps)
+            if row and due and remaining == 1:
+                if settings['daily_limit'] == 1:
+                    # 只允许一次时轮流，避免有目标就永远不能自由思考，或反过来。
+                    if free_due and self._meta('last_reflection_kind') == 'scheduled':
+                        row = None
+                elif not last_free or now - datetime.fromisoformat(last_free) >= timedelta(days=1):
+                    if free_due and not self._meta('free_reflection_run'):
+                        row = None
+                    elif stamps and datetime.fromisoformat(due) < datetime.fromisoformat(stamps[0]) + timedelta(days=1):
+                        return False
             if row:
                 item = self._refresh_due_sources(dict(row))
                 if db.execute("""SELECT 1 FROM character_goal_step s JOIN task t ON t.id=s.source_task
@@ -733,13 +747,15 @@ class ProactiveCoordinator:
                 task_id = self._submit_followup(db, item, basis, policy, 'reflection')
                 if task_id is None:
                     return False
-            elif due and now >= datetime.fromisoformat(due):
+            elif free_due and not self._meta('free_reflection_run'):
                 task_id = self._submit_free(now, due, (now + interval).isoformat(), 1)
             else:
                 return False
             # 预留次数与实际提交同一事务；失败回滚，不在重启后补做全部积压。
             self._meta('reflection_runs', canonical(stamps + [now.isoformat()]))
-            if settings['free_enabled']:
+            self._meta('last_reflection_kind', 'scheduled' if row else 'free')
+            if not row:
+                self._meta('last_free_reflection', now.isoformat())
                 self._meta('reflection_next', (now + interval).isoformat())
             self.store.record_event('character_reflection_submitted', task_id)
             return True

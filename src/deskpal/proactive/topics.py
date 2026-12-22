@@ -96,6 +96,8 @@ def reflection_basis(app: Any) -> tuple[str, str]:
     data = dict(purpose='reflection', opportunity='free', reason='低频自主思考机会，不是用户请求', topics=[])
     # 自由思考在发送前沿用云端许可。受限主题仅通过本地模型的显式查询读取。
     with app.store.transaction() as db:
+        from .portfolio import overview
+        data.update(overview(app, db))
         rows = db.execute("""SELECT i.id,title,revision,origin,motivation,understanding,progress,question,next_action
             FROM interest_topic i LEFT JOIN topic_visit v ON v.topic_id=i.id
             WHERE status='active' AND use_policy='cloud_allowed'
@@ -104,23 +106,9 @@ def reflection_basis(app: Any) -> tuple[str, str]:
             topic = dict(row)
             if len(canonical(topic).encode()) > 4000:
                 topic = {key: row[key] for key in ('id','title','revision','origin','question')}
-            if len(canonical([*data['topics'], topic]).encode()) <= 6800:
+            if len(canonical({**data, 'topics': [*data['topics'], topic]}).encode()) <= 8100:
                 data['topics'].append(topic)
                 db.execute("INSERT OR REPLACE INTO topic_visit VALUES(?,?)", (row['id'], app.proactive.clock().isoformat()))
                 if len(data['topics']) == 3:
                     break
-        # 轮流展示未结束的目标。用户暂停的目标不交给模型自行恢复。
-        cursor = app.proactive._meta('goal_visit_cursor')
-        goals = db.execute("""SELECT g.id,g.title,g.revision,g.status,g.next_action,
-            (SELECT a.due_at FROM character_goal_step s JOIN attention a ON a.id=s.attention_id
-             WHERE s.goal_id=g.id AND a.status='pending') AS due_at
-            FROM character_goal g WHERE g.status IN ('active','paused') AND NOT user_paused
-            AND use_policy='cloud_allowed' ORDER BY g.id<=?,g.id LIMIT 3""",(cursor,)).fetchall()
-        if goals:
-            app.proactive._meta('goal_visit_cursor',goals[-1]['id'])
-            data['character_goals'] = []
-            for goal in goals:
-                data['character_goals'].append(dict(goal))
-                if len(canonical(data).encode())>7900:
-                    data['character_goals'][-1] = {k:goal[k] for k in ('id','status','revision')}
     return canonical(data), 'cloud_allowed'

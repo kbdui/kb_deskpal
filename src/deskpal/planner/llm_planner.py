@@ -122,9 +122,9 @@ def _instruction(*, origin: str, initial: bool, observation: Mapping[str, Any] |
     elif origin == 'proactive':
         parts.append(PROACTIVE_DECISION)
         parts.append('结合自身经历自由决定是否探索。可用 character_goal_list 核对自己的目标，值得投入才创建，不必每次找事做。'
-                     'character_goals 是已有追求摘要，到期前不要重复排期。character_goal 是本次自主目标，read_goal_first 时先按 id 查全。'
+                     '自由思考时结合goal_counts和character_goals的进展、近期状态与review核对整体负担、重复目标、无排期事项；可先查详情再调整、暂停或放弃，也可休息或探索新方向。不要擅自续做已暂停工作，不重复排期。character_goal 是本次自主目标，read_goal_first 时先按 id 查全。'
                      '仅在 creation_dir 内创作，用真实结果评估。需要跨阶段资料时单独 work_checkpoint，否则用 character_goal_update 记录进展及下一步，或 character_goal_status 暂停、完成、放弃。'
-                     '两种续办方式只选一种，不另排同一行动。新认识可 reflection_record 并按需整理记忆。没有值得说的内容就 quiet。\n')
+                     '完成时按性质指定completion_kind：reflection仅限自我评价，creation创作，research研究，operation实际操作。成果待核实不能当作已经证实。两种续办方式只选一种，不另排同一行动。新认识可 reflection_record 并按需整理记忆。没有值得说的内容就 quiet。\n')
     elif origin == 'plugin':
         parts.append('按渠道规则交付；结束用 quiet（reply=""）或 answer，不用 clarify 等待桌面用户。\n')
     else:
