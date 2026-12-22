@@ -52,7 +52,8 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
         historical_task = learning.app.tasks.get(source['id'].rsplit(':', 1)[0])
         catalog[f'history{index}'] = dict(content=str(entry.get('content', '')), role=entry.get('role', 'assistant'),
             origin='user_message' if entry.get('role') == 'user' else 'assistant_output', refs=[ref],
-            published=True, **(user_speaker if entry.get('role') == 'user' else character_speaker),
+            published=True, source_task_id=source['id'].rsplit(':', 1)[0], source_session_id=context.conversation_id,
+            **(user_speaker if entry.get('role') == 'user' else character_speaker),
             use_policy=source.get('use_policy', context.use_policy), created_at=historical_task.created_at.isoformat() if historical_task else created_at)
         refs.append(ref)
     for index, observation in enumerate(observations):
@@ -141,6 +142,10 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
             valid_from=item.draft.valid_from.isoformat() if item.draft.valid_from else None,
             valid_to=item.draft.valid_to.isoformat() if item.draft.valid_to else None,
             original_source_key=f'memory{index}', source_refs=original_refs))
+        if item.draft.predicate == 'experience_synthesis':
+            supporting = learning.experiences.supporting(original_refs, now)[:6]
+            understandings[-1]['supporting_episodes'] = [s.draft.content for s in supporting]
+            refs.extend(dict(kind='memory', id=s.id, revision=s.revision) for s in supporting)
     previous = learning.app._conversation_repository.context_summary(context.conversation_id, context.conversation_epoch,
         allow_restricted=learning.app._interaction.allow_restricted) if not context.conversation_id.startswith('single:') else None
     if previous and not previous.get('unavailable'):
@@ -180,6 +185,13 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
         if emotion:
             source_refs.extend(emotion['source'].get('refs', []))
     for ref in source_refs[:64]:
+        if ref['kind'] == 'work_event' and ref.get('available', True):
+            entry = learning.materials._entry(ref)
+            if (entry and (restricted or entry['use_policy'] == 'cloud_allowed')
+                    and not any(ref in row['refs'] for row in catalog.values())):
+                catalog['source:work:' + ref['id']] = dict(**character_speaker, **entry, previously_organized=True)
+                refs.append(ref)
+            continue
         if ref['kind'] == 'plugin_experience' and ref.get('available', True):
             from deskpal.plugins.experiences import read as read_experience
             experience = read_experience(learning.app, ref['id'])

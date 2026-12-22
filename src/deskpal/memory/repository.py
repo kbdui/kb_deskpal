@@ -479,6 +479,26 @@ class SQLiteMemoryRepository:
                 item = self._get(replacement[0][0])
             return item
 
+    def experience_links(self, memory_id: str, revision: int, *, from_episode: bool) -> tuple[MemoryItem, ...]:
+        """只沿已采用的综合认识与它实际引用的经历走一步。"""
+        where = ('l.object_id=? AND l.revision=?' if from_episode else 'l.memory_id=? AND a.revision=?')
+        target = 'a' if from_episode else 'b'
+        with self._lock:
+            self._open()
+            rows = self._db.execute(f"""SELECT {target}.*,s.payload AS source_payload
+                FROM learning_link l
+                JOIN memory_heads h ON h.id=l.memory_id
+                JOIN memory_revisions a ON a.id=h.id AND a.revision=h.revision
+                JOIN memory_heads e ON e.id=l.object_id AND e.revision=l.revision
+                JOIN memory_revisions b ON b.id=e.id AND b.revision=e.revision
+                JOIN memory_sources s ON s.id={target}.source_id
+                WHERE l.kind='memory' AND l.available=1 AND {where}
+                AND a.status='accepted' AND b.status='accepted'
+                AND json_extract(a.draft,'$.predicate')='experience_synthesis'
+                AND json_extract(b.draft,'$.destination')='episode'
+                ORDER BY {target}.recorded_at DESC,{target}.id LIMIT 6""", (memory_id, revision))
+            return tuple(self._decode(row) for row in rows)
+
     def character_heads(self, subject: str) -> tuple[MemoryItem, ...]:
         """只取本角色已采用的自身理解，不从用户偏好、待确认或旧版本推断身份。"""
         with self._lock:

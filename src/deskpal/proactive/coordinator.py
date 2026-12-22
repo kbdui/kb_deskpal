@@ -386,18 +386,31 @@ class ProactiveCoordinator:
                 self._enqueue_review(pending)
                 return
         refs = self.app.learning.review_candidates(now)
+        synthesis = False
+        if self.app.learning.memory.mode == 'automatic':
+            last = self._meta('last_experience_review')
+            # 首次到期的复查优先。同一修订反复到期且没有变化时仍给经历回顾机会。
+            if not last or now - datetime.fromisoformat(last) >= timedelta(days=1):
+                attempts = json.loads(self._meta('review_attempts') or '{}')
+                if all(attempts.get(r['id'], {}).get('revision') == r['revision'] for r in refs):
+                    episodes = self.app.learning.experiences.select(now)
+                    if episodes:
+                        refs, synthesis = episodes, True
         if refs:
-            materials = self.app.learning.materials.select()
+            materials = [] if synthesis else self.app.learning.materials.select()
             identity = 'proactive-review:' + uuid4().hex
-            self.freeze_review(identity, refs, materials=materials)
-            self._meta('pending_review', identity)
+            with self.store.transaction():
+                self.freeze_review(identity, refs, materials=materials, synthesis=synthesis)
+                if synthesis:
+                    self._meta('last_experience_review', now.isoformat())
+                self._meta('pending_review', identity)
             self._enqueue_review(identity)
         self._meta('last_review', now.isoformat())
 
     def freeze_review(self, identity: str, refs: list[dict[str, Any]], *, attention: dict[str, Any] | None = None,
-                      materials: list[dict[str, Any]] | None = None) -> None:
+                      materials: list[dict[str, Any]] | None = None, synthesis: bool = False) -> None:
         """触发和执行读取同一份有界标识、修订及目标，不在执行时重新选批。"""
-        value = dict(refs=refs,
+        value = dict(refs=refs, synthesis=synthesis,
             attention_id=attention['id'] if attention else None,
             sources=json.loads(attention['refs']) if attention else [], materials=materials or [])
         with self.store.transaction() as db:

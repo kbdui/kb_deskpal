@@ -382,6 +382,30 @@ class MemoryRetriever:
                     order.append(key)
                     reasons[key] = ['previous_turn']
                     layers[key] = 'previous_turn'
+            # 只有直接命中的经历或综合认识才补充关联依据，仍走相同的归属、用途与容量检查。
+            links = getattr(self.repository, 'experience_links', None)
+            if links:
+                anchors = [items[key] for key in order if layers[key] in ('episode', 'character_self')
+                           and ('lexical' in reasons[key] or 'semantic' in reasons[key])
+                           and (layers[key] == 'episode' or items[key].draft.predicate == 'experience_synthesis')]
+                added = 0
+                for anchor in anchors[:2]:
+                    episode = layers[anchor.id] == 'episode'
+                    for related in links(anchor.id, anchor.revision, from_episode=episode):
+                        lane = layer(related, context, now)
+                        if (related.id in reasons or related.draft.profile_key
+                                or lane != ('character_self' if episode else 'episode')
+                                or not _eligible(related, now, include_local=not self.cloud, as_of=now)):
+                            continue
+                        items[related.id] = related
+                        layers[related.id] = lane
+                        reasons[related.id] = ['experience_link']
+                        order.append(related.id)
+                        added += 1
+                        if added == 2:
+                            break
+                    if added == 2:
+                        break
             # 相关的自我理解先入选；普通对话最多额外补一条近期认识，设置页预览独立。
             heads = getattr(self.repository, 'character_heads', None)
             if (heads and context.role_id and not context.followup

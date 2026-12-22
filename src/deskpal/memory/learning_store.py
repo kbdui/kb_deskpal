@@ -52,6 +52,30 @@ class LearningStore:
                 'AND h.id IN (SELECT value FROM json_each(?))', (*args, json.dumps(list(ids))))
             return {row['id']: self.memory._decode(row) for row in rows}
 
+    def episode_page(self, now: datetime, restricted: bool, offset: int) -> list[MemoryItem]:
+        """限制一次后台选材的读取量，按实际经历时间排序。"""
+        with self.memory._lock:
+            rows = self.memory._db.execute('SELECT r.*,s.payload AS source_payload' +
+                self._HEADS + self._LIVE + """ AND r.status='accepted'
+                AND json_extract(r.draft,'$.destination')='episode'
+                ORDER BY json_extract(s.payload,'$.created_at') DESC,r.recorded_at DESC,r.id LIMIT 32 OFFSET ?""",
+                (_stamp(now), restricted, offset))
+            return [self.memory._decode(row) for row in rows]
+
+    def recent_insights(self, now: datetime, restricted: bool, subject: str) -> list[MemoryItem]:
+        """给综合回顾提供去重背景，不把过去的推测当作新证据。"""
+        with self.memory._lock:
+            rows = self.memory._db.execute('SELECT r.*,s.payload AS source_payload' +
+                self._HEADS + self._LIVE + """
+                AND json_extract(r.draft,'$.predicate')='experience_synthesis'
+                AND json_extract(r.draft,'$.subject')=?
+                AND coalesce(json_extract(r.draft,'$.valid_to'),'9999')>?
+                AND coalesce(json_extract(r.draft,'$.valid_from'),'')<=?
+                AND coalesce(json_extract(r.draft,'$.archive_after'),'9999')>?
+                ORDER BY r.recorded_at DESC,r.id LIMIT 3""",
+                (_stamp(now), restricted, subject, _stamp(now), _stamp(now), _stamp(now)))
+            return [self.memory._decode(row) for row in rows]
+
     def relevant(self, request, now, restricted, known, tasks, excluded) -> list[MemoryItem]:
         # 只为命中的前四条解码完整来源。词项匹配仍与召回共用同一个评分函数。
         from .retrieval import _score, _terms

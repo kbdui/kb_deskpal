@@ -205,6 +205,9 @@ class PersistentTaskManager:
                 status = TaskStatus.CANCELLED
             conn.execute("UPDATE task SET status=?,result=?,error=?,revision=revision+1,updated_at=? WHERE id=?",
                          (status.value, saved, error, utc_now().isoformat(), task_id))
+            if status == TaskStatus.COMPLETED and not scrubbed and isinstance(result, dict):
+                from .experience import register
+                register(conn, task_id, result)
             from deskpal.conversation.projection import publish_task_state
             publish_task_state(self.store, conn, task_id, status.value, json.loads(saved), error)
             self.store.record_terminal_effect(conn, task_id, status.value)
@@ -450,6 +453,7 @@ class PersistentTaskManager:
         """清除已撤销会话的工作副本，保留任务结果、工具执行记录和日程。"""
         with self.store.transaction() as conn:
             self._clear_stages(conn, task_id)
+            conn.execute("UPDATE dependency_version SET active=0,revision=revision+1 WHERE kind='work_event' AND object_id=?", (task_id,))
             for table in ('context_snapshot', 'context_history', 'context_archive_source', 'task_amendment'):
                 conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             conn.execute("UPDATE submission SET status='Blocked' WHERE task_id=? AND status IN ('Queued','Claimed')", (task_id,))
@@ -474,6 +478,7 @@ class PersistentTaskManager:
             conn.execute("UPDATE attempt SET result=NULL,review_evidence=NULL WHERE task_id=?", (task_id,))
             conn.execute("UPDATE audit_outbox SET data='{}' WHERE task_id=?", (task_id,))
             conn.execute('DELETE FROM conversation_context_summary WHERE conversation_id IN (SELECT conversation_id FROM turn_ref WHERE task_id=?)', (task_id,))
+            conn.execute("UPDATE dependency_version SET active=0,revision=revision+1 WHERE kind='work_event' AND object_id=?", (task_id,))
             conn.execute("DELETE FROM context_snapshot WHERE task_id=?", (task_id,))
             for table in ("decision_round", "task_amendment", "task_origin", "context_history", "context_archive_source"):
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():

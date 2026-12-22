@@ -54,6 +54,8 @@ class FeedbackLearning:
         self._delivery_lock = RLock()
         from .deferred_learning import DeferredLearningSources
         self.materials = DeferredLearningSources(app, self.store)
+        from .experiences import ExperienceIndex
+        self.experiences = ExperienceIndex(self)
         # 旧版已明确保存的内容也补接真实消息关联；不推测缺失会话。
         for memory_id, task in self.store.unlinked():
             link = app._humanization.turn(task)
@@ -82,6 +84,10 @@ class FeedbackLearning:
                 if policy is None or (policy == 'local_only' and not self.app._interaction.allow_restricted):
                     raise WorkflowBlocked('Learning original message is no longer available')
 
+            elif ref['kind'] == 'work_event':
+                event = self.materials._entry(ref)
+                if event is None or (event['use_policy'] == 'local_only' and not self.app._interaction.allow_restricted):
+                    raise WorkflowBlocked('Work event is no longer available')
             elif ref['kind'] == 'reflection':
                 from deskpal.proactive.reflection import read
                 value = read(self.app, ref['id'])
@@ -150,6 +156,8 @@ class FeedbackLearning:
 
     def _input(self, task_id: str, request: str, response: str, observations: tuple[dict[str, Any], ...],
                context: PreparedTurn, batch: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, MemoryItem]]:
+        if batch and batch.get('synthesis'):
+            return self.experiences.build_input(batch['refs'], context)
         from .learning_context import build_input
         return build_input(self, task_id, request, response, observations, context, batch)
 
@@ -512,7 +520,8 @@ class FeedbackLearning:
                 payload['history_lookup_available'] = can_lookup and not lookup_used and attempt < 3
                 provider = (self.app._interaction.calls(task_id, 'memory_evaluation') if kind == 'turn' else
                             self.app._interaction.gateway.bind(task_id, 'memory_evaluation', guard))
-                self._note_review_attempt(items)
+                if not payload.get("experience_synthesis"):
+                    self._note_review_attempt(items)
                 evaluation_started = True
                 result = evaluate(provider, payload, correction=bool(correction_code),
                     correction_code=correction_code, correction_field=correction_field,
@@ -609,6 +618,9 @@ class FeedbackLearning:
     def _commit(self, identity: str, result: dict[str, Any], payload: dict[str, Any],
                 items: dict[str, MemoryItem], context: PreparedTurn, guard: Any) -> None:
         from deskpal.memory.management import validate_result
+        synthesis = payload.get('experience_synthesis')
+        if synthesis:
+            self.experiences.validate(result, payload['catalog'])
         reports = validate_result(result, payload)
         items = dict(items)
         catalog = payload['catalog']
@@ -658,7 +670,10 @@ class FeedbackLearning:
         with self.app._privacy.publication(context.privacy_epoch), self.repository.batch():
             guard()
             for row in result['memories']:
-                source, draft = self._draft(row, catalog, context, fresh=identity.startswith('turn:'))
+                if synthesis:
+                    source, draft = self.experiences.draft(row, payload, context)
+                else:
+                    source, draft = self._draft(row, catalog, context, fresh=identity.startswith('turn:'))
                 self._check_pending_deadline(draft, MemoryStatus.CANDIDATE)
                 # 精确相同文本只作为确定性去重；语义合并由 reviews 决定。
                 duplicate = next((item for item in items.values() if item.draft.content == draft.content
@@ -692,6 +707,12 @@ class FeedbackLearning:
                                         valid_to=draft.valid_to or previous.draft.valid_to)
                 status = (MemoryStatus.ARCHIVED if decision in ('archive', 'merge') else
                           MemoryStatus.ACCEPTED if decision == 'adopt' else previous.status)
+                if previous.draft.predicate == 'experience_synthesis':
+                    draft = replace(draft, predicate=previous.draft.predicate)
+                    if decision == 'adopt':
+                        support = self.experiences.supporting(self.store.refs(previous.id), self.app.proactive.clock())
+                        if len([s for s in support if s.id not in forgotten]) < 2:
+                            raise FeedbackValidationError('source_invalid', 'reviews')
                 if status == MemoryStatus.DISPUTED:
                     status = MemoryStatus.CANDIDATE
                 if draft.destination == 'habit' and status == MemoryStatus.ACCEPTED:
@@ -789,9 +810,11 @@ class FeedbackLearning:
                 if key == 'user' or entry.get('published')
                 for ref in entry.get('refs', []) if ref['kind'] == 'dialogue_turn'}
             # 草稿无真实消息引用，不会获得最终正文覆盖回执；后台也只标实际读过的正文。
+            if synthesis:
+                self.store.mark_messages(payload['_coverage'])
             self.store.mark_messages(messages)
             self.store.mark_messages({self.materials.key(ref): entry['content'] for entry in catalog.values()
-                for ref in entry.get('refs', []) if ref['kind'] in {'reflection', 'plugin_experience'}})
+                for ref in entry.get('refs', []) if ref['kind'] in {'reflection', 'plugin_experience', 'work_event'}})
         # SQLite 事务已提交；跨库靠幂等回执恢复，不把网络或另一个库放进本库事务。
         if changed and self.app._interaction.has_turn(context.task_id):
             self._release_turn_sources(context.task_id, changed, forgotten)

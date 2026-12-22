@@ -19,10 +19,17 @@ class DeferredLearningSources:
 
     @staticmethod
     def key(ref: dict[str, Any]) -> str:
-        return ref['kind'] + ':' + ref['id'] if ref['kind'] in {'reflection', 'plugin_experience'} else ref['id']
+        return ref['kind'] + ':' + ref['id'] if ref['kind'] in {'reflection', 'plugin_experience', 'work_event'} else ref['id']
 
     def _entry(self, ref: dict[str, Any]) -> dict[str, Any] | None:
-        task_id = ref['id'] if ref['kind'] in {'reflection', 'plugin_experience'} else ref['id'].rsplit(':', 1)[0]
+        task_id = ref['id'] if ref['kind'] in {'reflection', 'plugin_experience', 'work_event'} else ref['id'].rsplit(':', 1)[0]
+        if ref['kind'] == 'work_event':
+            from deskpal.workflow.experience import read
+            with self.app.store.read_connection() as db:
+                event = read(db, task_id)
+            if not event or ref['revision'] != 1:
+                return None
+            return dict(event, available=True, refs=[ref])
         task = self.app.tasks.get(task_id)
         if task is None or task.status != TaskStatus.COMPLETED:
             return None
@@ -67,6 +74,8 @@ class DeferredLearningSources:
                          published=True, created_at=row['created_at'])
         if self.app._humanization.reference_policy(ref['kind'], ref['id'], ref['revision']) is None:
             return None
+        entry.setdefault('source_task_id', task_id)
+        entry.setdefault('source_session_id', ref.get('conversation_id') or 'single:' + task_id)
         return {**entry, 'content': content, 'use_policy': policy, 'available': True, 'refs': [ref]}
 
     def load(self, material: dict[str, Any]) -> dict[str, Any] | None:
@@ -83,7 +92,8 @@ class DeferredLearningSources:
             self.app.store.check_privacy(db)
             rows = db.execute("""SELECT t.id,t.updated_at FROM task t
                 WHERE t.status='Completed' AND t.scrubbed=0 AND (t.updated_at,t.id)>(?,?)
-                AND (EXISTS(SELECT 1 FROM context_snapshot s WHERE s.task_id=t.id AND s.purpose IN ('reflection','plugin_experiences'))
+                AND (EXISTS(SELECT 1 FROM context_snapshot s WHERE s.task_id=t.id AND (s.purpose IN ('reflection','plugin_experiences') OR
+                    (s.purpose='work_event' AND json_extract(s.items,'$.pending')=1)))
                     OR EXISTS(SELECT 1 FROM conversation_turn p WHERE p.task_id=t.id AND p.published=1))
                 ORDER BY t.updated_at,t.id LIMIT ?""", (*cursor, self.PAGE_SIZE)).fetchall()
             refs = []
@@ -92,6 +102,9 @@ class DeferredLearningSources:
                     refs.append(dict(kind='reflection', id=row['id'], revision=1, available=True))
                 if db.execute("SELECT 1 FROM context_snapshot WHERE task_id=? AND purpose='plugin_experiences'", (row['id'],)).fetchone():
                     refs.append(dict(kind='plugin_experience', id=row['id'], revision=1, available=True))
+                if db.execute("""SELECT 1 FROM context_snapshot WHERE task_id=? AND purpose='work_event'
+                    AND json_extract(items,'$.pending')=1""", (row['id'],)).fetchone():
+                    refs.append(dict(kind='work_event', id=row['id'], revision=1, available=True))
                 turn = db.execute('SELECT conversation_id,sequence FROM turn_ref WHERE task_id=?', (row['id'],)).fetchone()
                 if turn:
                     refs.extend(dict(kind='dialogue_turn', id=row['id'] + ':' + side, revision=turn['sequence'],
