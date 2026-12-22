@@ -18,6 +18,7 @@ dependencies = [
     "python-docx==1.2.0; sys_platform == 'win32'",
     "XlsxWriter==3.3.7; sys_platform == 'win32'",
     "reportlab==5.1.3; sys_platform == 'win32'",
+    "openpyxl==3.1.5; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -27,7 +28,7 @@ deskpal = "deskpal.application.cli:main"
 deskpal-gui = "deskpal.gui.main:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4", "mypy>=1.10", "openpyxl==3.1.5; sys_platform == 'win32'"]
+dev = ["pytest>=7.4", "mypy>=1.10"]
 screenshot = ["mss>=10.0,<11"]
 # Optional local CPU retrieval; prepare the model cache explicitly.
 embedding = ["fastembed==0.9.0"]

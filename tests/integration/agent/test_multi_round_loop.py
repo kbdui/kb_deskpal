@@ -597,6 +597,72 @@ def test_chart_to_conversation_preview(app_model, monkeypatch, upload):
             app._table_upload(unrelated.id, "series.csv")
 
 
+def test_uploaded_workbook_to_report_and_verified_revision(app_model, monkeypatch):
+    import io
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows document tools")
+    from openpyxl import Workbook
+    from docx import Document
+    from deskpal.conversation.extract import prepare
+    from deskpal.sandbox.errors import IsolationError
+
+    app, model, _ = app_model
+    monkeypatch.setattr(type(app.config.llm), "supported", property(lambda _: True))
+    app.set_workspace_edit(True, 0)
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "地区明细"
+    sheet.append(["月份", "额度"])
+    sheet.append(["原始数据甲", 5])
+    sheet.append(["原始数据乙", 17])
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    upload = prepare("预算.xlsx", buffer.getvalue())
+    original = model.chat
+    source = dict(upload_name=upload.name, sheet=sheet.title, cell_range="A1:B3")
+    seen = []
+    calls = [
+        ("read_document", dict(upload_name=upload.name)),
+        ("analyze_table", source),
+        ("create_document", dict(path="分析.docx", title="预算", sections=[dict(source, heading="原始明细")])),
+        ("read_document", dict(input_path="分析.docx", section=1)),
+        ("create_document", dict(path="分析-复核.docx", title="预算",
+                                 sections=[dict(source, heading="复核", text="平均额度为 11。")])),
+        ("read_document", dict(input_path="分析-复核.docx", mode="read")),
+    ]
+
+    def chat(messages, *, tools=()):
+        if messages[0].content.startswith("[PLANNING]"):
+            assert "[READ]" in messages[0].content
+            seen.append("\n".join(m.content for m in messages))
+            if len(seen) <= len(calls):
+                name, args = calls[len(seen)-1]
+                return LLMResponse("", (ToolCall(name, args, str(len(seen))),))
+            return LLMResponse("已核对原表，并保存了修订版。")
+        return original(messages, tools=tools)
+
+    model.chat = chat
+    conversation = app.conversation_ensure_default()
+    task = app.submit("阅读附件，生成报告，复核并另存修订版", conversation_id=conversation["id"],
+                      expected_context_epoch=conversation["context_epoch"], desktop_user=True,
+                      uploads=(upload,), use_policy="cloud_allowed")
+    result = app.wait(task.id, timeout=40)
+    assert result.status == TaskStatus.COMPLETED, result.error
+    assert len(result.tool_results) == 6 and all(item.success for item in result.tool_results), result.tool_results
+    assert "仅为预览" in seen[0] and "原始数据甲" not in seen[0]
+    assert result.tool_results[1].output["columns"][1]["mean"] == 11
+    assert "原始数据甲" in result.tool_results[3].output["text"]
+    assert "平均额度为 11" in result.tool_results[-1].output["text"]
+    root = app.core.workspace_dir
+    assert Document(root / "分析.docx").paragraphs[1].text == "原始明细"
+    assert Document(root / "分析-复核.docx").paragraphs[1].text == "复核"
+    other = app.submit("独立请求")
+    assert app.wait(other.id, timeout=10).status == TaskStatus.COMPLETED
+    with pytest.raises(IsolationError):
+        app._document_upload(other.id, upload.name)
+
+
 def test_each_new_permission_group_requires_new_confirmation(app_model):
     app, model, probe = app_model
     dangerous = Probe()

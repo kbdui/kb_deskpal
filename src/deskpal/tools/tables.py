@@ -4,9 +4,11 @@ from hashlib import sha256
 from pathlib import PureWindowsPath
 from typing import Any
 
+from deskpal.sandbox.document import extract_document
 from deskpal.sandbox.errors import IsolationError
 from deskpal.sandbox.python import run_python
 from deskpal.sandbox.text import TextBroker
+from .document_reader import DocumentReader, excel_fields
 from .models import PermissionLevel, ToolCall, ToolContext, ToolResult, ToolSpec
 from .table_data import Plot, parse_table
 
@@ -17,7 +19,7 @@ def _string(limit):
 
 def source_fields():
     return {"input_path": _string(512), "upload_name": _string(180),
-            "csv_text": _string(16384), "transform": _string(32768)}
+            "csv_text": _string(16384), "transform": _string(32768), **excel_fields()}
 
 
 def plot_fields():
@@ -28,15 +30,18 @@ def plot_fields():
 
 class TableTool:
     def __init__(self, broker: TextBroker, upload: Callable[[str, str], str], *,
+                 reader: DocumentReader | None = None,
                  publish_check: Callable[[ToolCall, ToolContext], None] | None = None):
         self.broker = broker
+        self.reader = reader
         self.upload = upload
         self.publish_check = publish_check
 
     @property
     def spec(self):
         properties = source_fields()
-        source = ("数据源三选一：工作区 input_path、本任务附件 upload_name（含扩展名），均支持有表头的 CSV、TSV 或 JSON 对象数组；"
+        source = ("数据源三选一：工作区 input_path、本任务附件 upload_name（含扩展名），均支持有表头的 CSV、TSV、JSON 对象数组或 XLSX"
+                  "（指定 sheet 和含表头的 cell_range 如 A1:D30，转为 CSV，不计算公式）；"
                   "或直接给有表头的 csv_text。可选 transform 为受限 Python，读取原文 input_text，须 print 一个 JSON 对象数组。")
         required = []
         if self.publish_check is None:
@@ -58,8 +63,10 @@ class TableTool:
             return args["csv_text"], ".csv"
         name = args.get("input_path") or args["upload_name"]
         suffix = PureWindowsPath(name).suffix.lower()
+        if suffix == ".xlsx" and self.reader is not None:
+            return self.reader.load(task, args)
         if suffix not in {".csv", ".tsv", ".json"}:
-            raise IsolationError("表格文件只支持 CSV、TSV 或 JSON 对象数组。")
+            raise IsolationError("表格文件只支持 XLSX、CSV、TSV 或 JSON 对象数组。")
         if "upload_name" in args:
             return self.upload(task, name), suffix
         return self.broker.workspace.read_bytes(name, broker_limit=1 << 20).decode("utf-8-sig"), suffix
@@ -74,6 +81,15 @@ class TableTool:
             source, suffix = self._input(task, arguments)
             if snapshots is not None:
                 snapshots[key] = (source, suffix)
+        selection = {k: arguments[k] for k in ("sheet", "cell_range") if k in arguments}
+        if suffix == ".xlsx":
+            source = extract_document(source, suffix, "table", lambda: self.broker.check_active(task),
+                                      **selection)["csv"]
+            if len(source.encode()) > 1 << 20:
+                raise IsolationError("区域转为 CSV 后超过 1 MiB，请缩小范围。")
+            suffix = ".csv"
+        elif selection:
+            raise IsolationError("仅 XLSX 支持选择工作表和单元格区域。")
         if "transform" in arguments:
             source = run_python(arguments["transform"], source.encode(), report=True,
                                 check=lambda: self.broker.check_active(task))

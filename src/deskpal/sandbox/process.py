@@ -1,4 +1,4 @@
-"""Windows supervisor for the two fixed sandbox adapters. No guest argv or environment."""
+"""Windows supervisor for fixed sandbox adapters. No guest argv or environment."""
 from collections.abc import Callable
 from importlib.util import find_spec
 import mmap
@@ -14,6 +14,7 @@ from .errors import IsolationError
 
 _WORKER = Path(__file__).with_name("_worker.py")
 _CODE_WORKER = Path(__file__).with_name("_code_worker.py")
+_DOCUMENT_WORKER = Path(__file__).with_name("_document_worker.py")
 _SLOTS = BoundedSemaphore(3)
 MAX_FRAME = 4 * 1024 * 1024 + 2048
 
@@ -107,8 +108,11 @@ def _run(channel, command, check: Callable[[], None], deadline: float, *, code_j
             job.Close()
 
 
-def execute(frame: bytes, check: Callable[[], None], timeout: float = 6.0, *, code_job=False) -> bytes:
-    if len(frame) > MAX_FRAME:
+def execute(frame: bytes, check: Callable[[], None], timeout: float = 6.0, *,
+            code_job=False, document_job=False) -> bytes:
+    if code_job and document_job:
+        raise ValueError("Only one adapter may run")
+    if len(frame) > ((10 << 20) + 4096 if document_job else MAX_FRAME):
         raise IsolationError("输入超过隔离文件处理上限。")
     deadline = monotonic() + timeout
     check()
@@ -118,13 +122,15 @@ def execute(frame: bytes, check: Callable[[], None], timeout: float = 6.0, *, co
             raise IsolationError("隔离进程繁忙，请稍后重试。")
     try:
         check()
-        spec = find_spec("pydantic_monty" if code_job else "wasmtime")
+        spec = find_spec("openpyxl" if document_job else "pydantic_monty" if code_job else "wasmtime")
         if not spec or not spec.origin:
+            if document_job:
+                raise IsolationError("实验环境缺少文档读取依赖，请更新安装。")
             if code_job:
                 raise IsolationError("实验环境缺少 Monty，代码未执行。")
             raise IsolationError("实验环境缺少 Wasmtime，文件处理已停止。")
         site = Path(spec.origin).parent.parent
-        worker = _CODE_WORKER if code_job else _WORKER
+        worker = _DOCUMENT_WORKER if document_job else _CODE_WORKER if code_job else _WORKER
         if code_job:
             runtime = Path(sys.prefix) / "Scripts" / "monty.exe"
             if not runtime.is_file():

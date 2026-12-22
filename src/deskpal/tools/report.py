@@ -60,7 +60,7 @@ def _section(data, table, excel):
     heading = _text(data["heading"]) if "heading" in data else ""
     text = _text(data["text"], multiline=True) if "text" in data else ""
     if not table:
-        if "chart" in data or "transform" in data or not text:
+        if any(k in data for k in ("chart", "transform", "sheet", "cell_range")) or not text:
             raise IsolationError("每节都需要正文或表格，绘图和转换必须指定本节的数据源。")
         return Section(heading, text, None, None, frozenset())
     if not excel and len(table.columns) > 8:

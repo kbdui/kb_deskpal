@@ -3,6 +3,7 @@
 import io
 from pathlib import Path
 import re
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -114,12 +115,32 @@ def _qt_content(blob: bytes, ext: str) -> str:
     return ""
 
 
+def _document_preview(blob: bytes, ext: str) -> str:
+    from deskpal.sandbox.document import extract_document
+    from deskpal.sandbox.errors import IsolationError
+
+    try:
+        summary = extract_document(blob, ext, "overview", lambda: None)
+    except IsolationError as exc:
+        raise UploadError(str(exc)) from None
+    if ext == ".pdf":
+        info = f"PDF 共 {summary['page_count']} 页。首页预览：" + summary["preview"]
+    elif ext == ".docx":
+        info = f"Word 有 {summary['section_count']} 个章节、{summary['table_count']} 张表。开头预览：" + summary["preview"]
+    else:
+        info = f"Excel 共 {summary['sheet_count']} 张工作表。前几张：" + "、".join(
+            row["sheet"] for row in summary["sheets"][:8])
+    return "仅为预览，完整内容需按文件名调用 read_document。\n" + info
+
+
 def prepare(name: str, blob: bytes) -> Upload:
     if not isinstance(name, str) or not isinstance(blob, bytes) or not 0 < len(blob) <= MAX_ONE:
         raise UploadError("请选用非空文件，单个文件不超过 8 MiB。")
     ext = Path(name).suffix.lower()
     try:
-        if ext in IMAGE_TYPES or ext == ".pdf":
+        if sys.platform == "win32" and ext in {".docx", ".xlsx", ".pdf"}:
+            text = _document_preview(blob, ext)
+        elif ext in IMAGE_TYPES or ext == ".pdf":
             text = _qt_content(blob, ext)
         elif ext in OFFICE:
             text = _office(blob, ext)

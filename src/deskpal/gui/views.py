@@ -17,6 +17,7 @@ MEMORY_TOOL_NAMES = {
     "run_python": "受限 Python 计算", "python_to_file": "用 Python 生成文件",
     "analyze_table": "分析表格", "plot_chart": "绘制图表",
     "create_document": "生成文档",
+    "read_document": "阅读文档", "search_documents": "检索文档正文",
     "write_text": "写入文本", "calendar_create": "创建日程",
     "calendar_list": "查看日程", "calendar_update": "更新日程",
     "calendar_delete": "删除日程", "calendar_events": "查看日程提醒记录",

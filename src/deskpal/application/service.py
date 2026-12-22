@@ -117,13 +117,17 @@ class ApplicationService:
         for tool in management_tools(self):
             self.tools.register_plugin_tool(AGENT, tool)
         if self.tools.text_broker is not None:
+            from deskpal.tools.document_reader import DocumentContentSearch, DocumentReader
             from deskpal.tools.report import ReportTool
             from deskpal.tools.tables import TableTool
             broker = self.tools.text_broker
-            tables = TableTool(broker, self._table_upload)
+            reader = DocumentReader(broker, self._document_upload)
+            self.tools.register_plugin_tool(FILES, reader)
+            self.tools.register_plugin_tool(FILES, DocumentContentSearch(reader))
+            tables = TableTool(broker, self._table_upload, reader=reader)
             self.tools.register_plugin_tool(FILES, tables)
             self.tools.register_plugin_tool(FILES, ReportTool(tables, self.tools.check_permission))
-            self.tools.register_plugin_tool(FILES, TableTool(broker, self._table_upload,
+            self.tools.register_plugin_tool(FILES, TableTool(broker, self._table_upload, reader=reader,
                                                              publish_check=self.tools.check_permission))
         from deskpal.plugins import bundled
         bundled.declare(self.tools)
@@ -573,15 +577,23 @@ class ApplicationService:
         return self._conversation_repository.task_location(id, task_id)
 
     def _table_upload(self, task_id: str, name: str) -> str:
+        return self._task_upload(task_id, name, binary=False)
+
+    def _document_upload(self, task_id: str, name: str) -> bytes:
+        return self._task_upload(task_id, name, binary=True)
+
+    def _task_upload(self, task_id: str, name: str, *, binary: bool):
         from deskpal.sandbox.errors import IsolationError
         with self.store.read_connection() as db:
             self.store.check_privacy(db, task_id)
-            rows = db.execute("""SELECT u.extracted FROM chat_upload u JOIN task t ON t.id=u.task_id
+            rows = db.execute("""SELECT CASE WHEN ? THEN u.content ELSE u.extracted END
+                FROM chat_upload u JOIN task t ON t.id=u.task_id
                 JOIN turn_ref r ON r.task_id=t.id JOIN conversation c ON c.id=r.conversation_id
                 WHERE u.task_id=? AND u.name=? AND u.mime='' AND t.scrubbed=0 AND c.deleted_at IS NULL
-                AND c.context_epoch=r.epoch LIMIT 2""", (task_id, name)).fetchall()
+                AND c.context_epoch=r.epoch AND t.use_policy='cloud_allowed' LIMIT 2""",
+                (binary, task_id, name)).fetchall()
         if len(rows) != 1:
-            raise IsolationError("本任务缺少该表格附件或存在同名附件，请核对文件名。")
+            raise IsolationError("本任务缺少可用的附件或存在同名附件，请核对文件名。")
         return rows[0][0]
 
     def workspace_chart_preview(self, conversation_id: str, item_id: str, attachment_id: str) -> dict[str, Any]:

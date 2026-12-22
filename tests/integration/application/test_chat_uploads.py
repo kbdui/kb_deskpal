@@ -139,9 +139,17 @@ def test_extraction_limits_and_formats(qapp, tmp_path):
         + b"trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % len(pdf)
     )
     assert "attachment" in prepare("demo.pdf", pdf).text
+    import sys
+    if sys.platform == "win32":
+        from openpyxl import Workbook
+        workbook = Workbook()
+        workbook.active.title = "hello"
+        workbook.active.append(["原始数据"])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        assert "hello" in prepare("test.xlsx", buffer.getvalue()).text
     for name, member, xml in [
         ("test.docx", "word/document.xml", "<d><p><t>hello</t></p></d>"),
-        ("test.xlsx", "xl/worksheets/sheet1.xml", '<w><row><c r="A1"><v>hello</v></c></row></w>'),
         ("test.pptx", "ppt/slides/slide1.xml", "<s><t>hello</t></s>"),
     ]:
         buffer = io.BytesIO()

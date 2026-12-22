@@ -227,7 +227,8 @@ class WorkspaceSandbox:
         return {"path": target.relative_to(self._root).as_posix(), "bytes_deleted": size}
 
     def search_files(self, path: str | None = None, *, query: str = "", limit: int = 100,
-                     max_entries: int = 10_000, max_depth: int = 32) -> dict[str, object]:
+                     max_entries: int = 10_000, max_depth: int = 32,
+                     suffixes: set[str] | None = None) -> dict[str, object]:
         """Bounded deterministic discovery, without opening contents or links."""
         if not isinstance(query, str) or type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Invalid search query or result limit")
@@ -264,6 +265,8 @@ class WorkspaceSandbox:
                         else:
                             truncated = True
                     elif stat.S_ISREG(metadata.st_mode) and query.casefold() in entry.name.casefold():
+                        if suffixes is not None and entry_path.suffix.lower() not in suffixes:
+                            continue
                         self.resolve_path(relative)
                         found.append({"path": relative, "bytes": metadata.st_size})
                 except (FileNotFoundError, PathViolation):

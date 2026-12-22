@@ -33,6 +33,7 @@ _TOOL_NAMES = {
     "run_python": "受限 Python 计算", "python_to_file": "用 Python 生成文件",
     "analyze_table": "分析表格", "plot_chart": "绘制图表",
     "create_document": "生成文档",
+    "read_document": "阅读文档", "search_documents": "检索文档正文",
     "document_search": "查找文件", "document_classify": "文件分类", "document_copy": "复制文件",
     "document_move": "移动文件", "document_delete": "删除文件", "screenshot_capture": "屏幕截图",
     "timer_create": "新建计时器", "timer_list": "查看计时器", "timer_cancel": "取消计时器",
@@ -107,6 +108,12 @@ def _output_detail(name: str, output: Any, *, reliable: bool) -> str:
     if name in {"calendar_create", "calendar_update"} and isinstance(output.get("id"), str) and isinstance(output.get("start_at"), str):
         title = _record_name(output, "title")
         return f"日程{'“' + title + '”' if title else ''}已{'建立' if name == 'calendar_create' else '更新'}；具体时间请在安排中查看。"
+    if name == "read_document":
+        source = _filename(output.get("input_path") or output.get("upload_name"))
+        return f"已读取“{source}”的文档内容。" if source else "已读取文档。"
+    if name == "search_documents" and isinstance(output.get("files"), list):
+        found = sum(bool(f.get("matches")) for f in output["files"] if isinstance(f, dict))
+        return f"本批有 {found} 份文档匹配关键词。"
     if name in {"document_search", "document_classify"} and isinstance(output.get("files"), list):
         detail = _list_detail(output["files"], "path", "个文件", paths=True)
         return detail + ("查询范围受限，结果未覆盖全部文件。" if output.get("truncated") is True else "")

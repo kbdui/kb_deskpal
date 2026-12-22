@@ -12,6 +12,10 @@ Panel {
     readonly property var labels:({confirm:"确认并继续",reject_tools:"拒绝该操作并继续",cancel:"终止整个请求",task_pause:"暂停",task_continue:"继续",resume:"继续执行",review_uncertain:"核实结果",task_append_requirement:"追加要求"})
     readonly property var actions:[...new Set(acts.concat(["Paused","Created","Planning","Running","Waiting"].includes(review.status)?["task_append_requirement"]:[]))].filter(key=>labels[key])
     function params() { return {id:item.task_id,revision:review.task_revision} }
+    function selection(args) {
+        if (!args.sheet && !args.cell_range) return ""
+        return "工作表 · "+(args.sheet||"默认")+"    区域 · "+(args.cell_range||"整表")
+    }
     function plotSummary(plot) {
         return ({line:"折线图",bar:"柱状图",scatter:"散点图"})[plot.kind]+" · "+plot.title+
                "\n横轴 · "+plot.x+"    数据系列 · "+Array.prototype.join.call(plot.y||[],"、")
@@ -54,6 +58,7 @@ Panel {
                         visible:!!text
                         text:part.input_path?"输入文件 · "+part.input_path:part.upload_name?"本轮附件 · "+part.upload_name:part.csv_text?"内联表格":""
                     }
+                    Caption { visible:!!text; text:card.selection(part) }
                     Caption { visible:!!text; text:part.chart?card.plotSummary(part.chart):"" }
                     ToolButton {
                         id:details
@@ -68,6 +73,7 @@ Panel {
             }
             Caption { text:pythonFile&&modelData.arguments.input_path?"输入文件 · "+modelData.arguments.input_path:""; visible:!!text }
             Caption { text:chart&&args.upload_name?"本轮附件 · "+args.upload_name:""; visible:!!text }
+            Caption { visible:!!text; text:chart?card.selection(args):"" }
             Caption { visible:chart; text:chart?card.plotSummary(args):"" }
             ToolButton { visible:chart&&!!args.csv_text; text:checked?"收起表格":"查看内联表格"; checkable:true; id:showTable }
             Caption { text:showTable.checked?args.csv_text:""; visible:!!text }

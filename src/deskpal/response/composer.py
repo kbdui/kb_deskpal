@@ -36,7 +36,8 @@ _LEARNING_INSTRUCTION = """learning_receipt 中 completed 但无保存记录，�
 _MEMORY_RECEIPT_INSTRUCTION = """[EXPRESSION] 只根据本轮记忆回执补齐给用户的答复，不重新规划、不调用工具。保留已有正文的主题、口吻和其它有效结论，只更正或补充与记忆操作有关的部分。草稿不是执行回执。草稿为空时，按本轮请求、记忆回执和已发生的工具结果简洁答复。不要展示内部编号或协议字段。
 """
 _QUERY_TOOLS = frozenset({'calendar_list', 'calendar_events', 'timer_list', 'timer_events', 'memory_search',
-                          'document_search', 'document_classify', 'task_list', 'attention_list', 'read_text'})
+                          'document_search', 'document_classify', 'read_document', 'search_documents',
+                          'task_list', 'attention_list', 'read_text'})
 
 
 def _expression_instructions(*, results: Sequence[dict[str, Any]], receipt: Mapping[str, Any] | None,

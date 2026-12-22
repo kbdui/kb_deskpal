@@ -13,6 +13,7 @@ from deskpal.workflow.models import WorkflowBlocked
 from deskpal.plugins.execution import ChannelDenied
 
 READ_ONLY_TOOLS = frozenset({"time", "echo", "read_text", "run_python", "analyze_table", "document_search", "document_classify",
+    "read_document", "search_documents",
     "calendar_list", "calendar_events", "timer_list", "timer_events", "memory_search", "role_read", "task_list",
     "notification_status", "attention_list", "tool_result_page", "topic_list"})
 
@@ -114,7 +115,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                 raw = ToolResult(False, error="执行前授权已变化，本次操作未执行。")
             except PathViolation:
                 error = "路径未通过工作区校验。请使用工作区内的相对路径，避开链接。"
-                if call.name in {"document_search", "document_classify"}:
+                if call.name in {"document_search", "document_classify", "search_documents"}:
                     error += "查询根目录时请省略 path 或填写 .。"
                 raw = ToolResult(False, error=error)
             if not isinstance(raw, ToolResult) or type(raw.success) is not bool:
