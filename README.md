@@ -1,6 +1,6 @@
 # Deskpal
 
-当前为 **explore 实验分支**，版本为 `0.14.0.dev0`。请使用本目录的 `Deskpal.cmd` 启动，详见[独立环境、文本沙箱与受限 Python](docs/developer-guide/explore-sandbox.md)。下文通用命令行示例不提供实验版 GUI 的数据隔离。
+当前为 **explore 实验分支**，版本为 `0.14.0.dev0`。请使用本目录的 `Deskpal.cmd` 启动，详见[独立环境、沙箱、受限 Python 与图表分析](docs/developer-guide/explore-sandbox.md)。下文通用命令行示例不提供实验版 GUI 的数据隔离。
 
 面向 Windows 的角色聊天与桌宠 Agent，提供 Qt 图形界面和命令行。需要 Python 3.11 或更高版本。
 

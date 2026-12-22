@@ -31,13 +31,20 @@ Panel {
         ColumnLayout {
             required property var modelData
             Caption { font.bold:true; text:(modelData.display_name||modelData.tool_name)+(modelData.tool_name==="role_update"?" · 将替换角色卡正文":"") }
-            readonly property bool pythonFile:modelData.tool_name==="python_to_file"
+            readonly property bool chart:modelData.tool_name==="plot_chart"
+            readonly property bool pythonFile:modelData.tool_name==="python_to_file" || chart
+            readonly property var args:modelData.arguments||({})
+            readonly property string script:(chart?args.transform:args.code)||""
             Caption { text:pythonFile?"新建文件 · "+modelData.arguments.path:""; visible:!!text }
             Caption { text:pythonFile&&modelData.arguments.input_path?"输入文件 · "+modelData.arguments.input_path:""; visible:!!text }
+            Caption { text:chart&&args.upload_name?"本轮附件 · "+args.upload_name:""; visible:!!text }
+            Caption { visible:chart; text:chart?(({line:"折线图",bar:"柱状图",scatter:"散点图"})[args.kind]+" · "+args.title+"\n横轴 · "+args.x+"    数据系列 · "+Array.prototype.join.call(args.y||[],"、")):"" }
+            ToolButton { visible:chart&&!!args.csv_text; text:checked?"收起表格":"查看内联表格"; checkable:true; id:showTable }
+            Caption { text:showTable.checked?args.csv_text:""; visible:!!text }
             ToolButton {
-                visible:pythonFile; text:checked?"收起受限 Python 代码":"查看受限 Python 代码"; checkable:true; id:showCode
+                visible:pythonFile&&!!script; text:checked?"收起受限 Python 代码":"查看受限 Python 代码"; checkable:true; id:showCode
             }
-            Caption { text:pythonFile?(showCode.checked?modelData.arguments.code:""):Theme.describe(modelData.arguments); visible:!!text }
+            Caption { text:pythonFile?(showCode.checked?script:""):Theme.describe(modelData.arguments); visible:!!text }
         }
     }
     Repeater {

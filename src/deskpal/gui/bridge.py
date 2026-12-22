@@ -38,7 +38,8 @@ READ_OPERATIONS = frozenset({"attentions", "notification_policy", "conversation_
                              "bindings", "proposals", "proposal", "settings", "notification_feed",
                              "notification_validate", "presentation", "companion",
                              "conversation_snapshot", "interaction_snapshot", "cleanup_status", "learning_records", "workspace_status",
-                             "reflection_settings", "model_connection_settings", "role_profiles"})
+                             "reflection_settings", "model_connection_settings", "role_profiles",
+                             "workspace_chart_preview"})
 CONTROL_OPERATIONS = frozenset({"task_pause", "task_continue", "notification_control", "notification_quiet", "task_append_requirement", "task_answer", "conversation_clear", "conversation_delete", "cancel", "reject_tools", "diagnostics", "request_forget", "attention_end"})
 PRIVACY_ACTIONS = frozenset({"forget", "correct", "accept", "reject"})
 MAX_PENDING = 32
@@ -426,10 +427,12 @@ class ApplicationBridge(QObject):
                 data = {"verified": verify_connection(self._app.config.llm)}
             elif command.operation in {"model_connection_settings", "role_profiles"}:
                 data = self._settings_snapshot(command.operation, command.parameters)
-            elif command.operation == "workspace_attachment_path":
+            elif command.operation in {"workspace_attachment_path", "workspace_chart_preview"}:
                 if self._app is None or set(command.parameters) != {"conversation_id", "item_id", "attachment_id"}:
                     raise ValueError("Invalid workspace attachment lookup")
-                data = self._app.workspace_attachment_path(**command.parameters)
+                lookup = (self._app.workspace_chart_preview if command.operation == "workspace_chart_preview"
+                          else self._app.workspace_attachment_path)
+                data = lookup(**command.parameters)
             else:
                 operation = "desktop_submit" if command.operation == "submit" else command.operation
                 data = facade.execute(operation, command.parameters)

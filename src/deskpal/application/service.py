@@ -51,7 +51,7 @@ from .learning import FeedbackLearning
 from deskpal.memory.coordinator import MemoryCoordinator
 
 _DESKTOP_USER = "用户从桌面提交"
-_WORKSPACE_EDITS = frozenset({"write_text", "python_to_file", "document_copy", "document_move", "document_delete"})
+_WORKSPACE_EDITS = frozenset({"write_text", "python_to_file", "plot_chart", "document_copy", "document_move", "document_delete"})
 
 
 class ApplicationService:
@@ -115,6 +115,12 @@ class ApplicationService:
             raise ValueError("Application requires the host tool registry")
         for tool in management_tools(self):
             self.tools.register_plugin_tool(AGENT, tool)
+        if self.tools.text_broker is not None:
+            from deskpal.tools.tables import TableTool
+            broker = self.tools.text_broker
+            self.tools.register_plugin_tool(FILES, TableTool(broker, self._table_upload))
+            self.tools.register_plugin_tool(FILES, TableTool(broker, self._table_upload,
+                                                             publish_check=self.tools.check_permission))
         from deskpal.plugins import bundled
         bundled.declare(self.tools)
         self.plugins = PluginRuntime(store, self.tools.plugin_manifests())
@@ -561,6 +567,38 @@ class ApplicationService:
     def conversation_task_location(self, id: str, task_id: str) -> dict[str, Any]:
         self._ready()
         return self._conversation_repository.task_location(id, task_id)
+
+    def _table_upload(self, task_id: str, name: str) -> str:
+        from deskpal.sandbox.errors import IsolationError
+        with self.store.read_connection() as db:
+            self.store.check_privacy(db, task_id)
+            rows = db.execute("""SELECT u.extracted FROM chat_upload u JOIN task t ON t.id=u.task_id
+                JOIN turn_ref r ON r.task_id=t.id JOIN conversation c ON c.id=r.conversation_id
+                WHERE u.task_id=? AND u.name=? AND u.mime='' AND t.scrubbed=0 AND c.deleted_at IS NULL
+                AND c.context_epoch=r.epoch LIMIT 2""", (task_id, name)).fetchall()
+        if len(rows) != 1:
+            raise IsolationError("本任务缺少该表格附件或存在同名附件，请核对文件名。")
+        return rows[0][0]
+
+    def workspace_chart_preview(self, conversation_id: str, item_id: str, attachment_id: str) -> dict[str, Any]:
+        import base64
+        from deskpal.sandbox.errors import PathViolation
+        from deskpal.sandbox.workspace import WorkspaceSandbox
+
+        self._ready()
+        file, root = self._conversation_repository.workspace_attachment(conversation_id, item_id, attachment_id)
+        if not file.get("chart_sha256") or root != str(self.core.workspace_dir):
+            return {"unavailable": "图表不属于当前工作区。"}
+        try:
+            sandbox = WorkspaceSandbox(self.core.workspace_dir)
+            if sandbox.workspace_dir != self.core.workspace_dir:
+                raise PathViolation("Workspace changed")
+            data = sandbox.read_bytes(file["path"], broker_limit=1 << 20)
+        except (PathViolation, OSError, RuntimeError, ValueError):
+            return {"unavailable": "原图已移动、删除或无法读取。"}
+        if sha256(data).hexdigest() != file["chart_sha256"]:
+            return {"unavailable": "文件已变化，无法预览原图。"}
+        return {"png": base64.b64encode(data).decode("ascii")}
 
     def workspace_attachment_path(self, conversation_id: str, item_id: str, attachment_id: str) -> dict[str, Any]:
         from deskpal.sandbox.errors import PathViolation

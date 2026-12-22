@@ -446,6 +446,77 @@ def test_python_report_authorization_and_attachment(app_model, auto, desktop):
     assert attachment["path"] == path and attachment["openable"]
 
 
+@pytest.mark.parametrize("upload", [False, True])
+def test_chart_to_conversation_preview(app_model, monkeypatch, upload):
+    import base64
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows chart tools")
+    from deskpal.conversation.extract import prepare
+    from deskpal.sandbox.errors import IsolationError
+    app, model, _ = app_model
+    raw = b"month,value\nJan,3\nFeb,5"
+    if upload:
+        # Keep the synthetic planning provider and permit attachment submission offline.
+        monkeypatch.setattr(type(app.config.llm), "supported", property(lambda _: True))
+    else:
+        (app.core.workspace_dir / "series.csv").write_bytes(raw)
+        app.set_workspace_edit(True, 0)
+    source = {"upload_name" if upload else "input_path": "series.csv"}
+    original = model.chat
+
+    def chat(messages, *, tools=()):
+        if messages[0].content.startswith("[PLANNING]"):
+            model.rounds += 1
+            if model.rounds == 1:
+                assert "[TABLE]" in messages[0].content
+                return LLMResponse("", (ToolCall("analyze_table", source, "stats"),))
+            if model.rounds == 2:
+                return LLMResponse("", (ToolCall("plot_chart", dict(source, kind="bar", x="month",
+                    y=["value"], path="reports/chart.png", title="月度数据"), "chart"),))
+            return LLMResponse("月度数据已绘图。")
+        return original(messages, tools=tools)
+
+    model.chat = chat
+    conversation = app.conversation_ensure_default()
+    cid = conversation["id"]
+    task = app.submit("分析并绘图", conversation_id=cid, expected_context_epoch=conversation["context_epoch"],
+                      desktop_user=True, uploads=(prepare("series.csv", raw),) if upload else (),
+                      use_policy="cloud_allowed")
+    result = app.wait(task.id, timeout=10)
+    path = app.core.workspace_dir / "reports/chart.png"
+    if upload:
+        assert result.status == TaskStatus.WAITING, result
+        assert not path.exists()
+        review = app.task_review(task.id)
+        assert review["missing_permissions"]["ordinary_tools"] == ["plot_chart"]
+        app.enqueue_confirmation(task.id, authorized_tools=["plot_chart"], plan_hash=review["plan_hash"])
+        result = app.wait(task.id, timeout=10)
+    assert result.status == TaskStatus.COMPLETED, result
+    assert result.tool_results[0].output["columns"][1]["mean"] == 4
+    assert result.tool_results[1].success, result.tool_results
+    timeline = app.conversation_timeline(cid)["items"]
+    reply = next(row for row in timeline if row["kind"] == "assistant_message")
+    file, = reply["attachments"]
+    args = (cid, reply["id"], file["id"])
+    assert file["chart_title"] == "月度数据"
+    assert base64.b64decode(app.workspace_chart_preview(*args)["png"]) == path.read_bytes()
+    with pytest.raises(KeyError):
+        app.workspace_chart_preview(*args[:2], "wrong-id")
+    other = app.conversation_create("另一会话", "other-chart")
+    with pytest.raises(KeyError):
+        app.workspace_chart_preview(other["id"], *args[1:])
+    path.write_bytes(b"changed")
+    assert "unavailable" in app.workspace_chart_preview(*args)
+    path.unlink()
+    assert "unavailable" in app.workspace_chart_preview(*args)
+    if upload:
+        unrelated = app.submit("不带表格的另一项任务")
+        assert app.wait(unrelated.id, timeout=10).status == TaskStatus.COMPLETED
+        with pytest.raises(IsolationError):
+            app._table_upload(unrelated.id, "series.csv")
+
+
 def test_each_new_permission_group_requires_new_confirmation(app_model):
     app, model, probe = app_model
     dangerous = Probe()

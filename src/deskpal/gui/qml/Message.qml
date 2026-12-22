@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
 
 ColumnLayout {
@@ -8,6 +9,18 @@ ColumnLayout {
     readonly property bool mine: row.kind==="user" || row.kind==="user_message"
     readonly property bool task: row.kind==="task_card"
     spacing:6
+    component FileAction: Basic.Button {
+        id:action
+        implicitWidth:54; implicitHeight:32
+        contentItem:Text {
+            text:action.text; color:Theme.accent; font.pixelSize:14
+            horizontalAlignment:Text.AlignHCenter; verticalAlignment:Text.AlignVCenter
+        }
+        background:Rectangle {
+            radius:Theme.radius; border.color:action.visualFocus?Theme.accent:Theme.line
+            color:action.down||action.hovered?Theme.tint:Theme.base
+        }
+    }
     Loader {
         Layout.fillWidth:true
         active:msg.task; visible:active
@@ -75,11 +88,51 @@ ColumnLayout {
     }
     Repeater {
         model:msg.row.attachments||[]
-        RowLayout {
+        ColumnLayout {
+            id:attachment
             required property var modelData
-            Caption { text:modelData.name||modelData.path||"工作区文件" }
-            Button { visible:!!modelData.openable; text:"打开"; onClicked:hub.send("attachment-open",{item_id:msg.row.id,attachment_id:modelData.id}) }
-            Button { text:"定位"; onClicked:hub.send("attachment-reveal",{item_id:msg.row.id,attachment_id:modelData.id}) }
+            Layout.fillWidth:true
+            readonly property bool chart:!!modelData.chart_sha256
+            property string preview:""
+            property string problem:""
+            function invoke(action) { hub.send(action,{item_id:msg.row.id,attachment_id:modelData.id}) }
+            Timer {
+                interval:80
+                running:attachment.chart && !attachment.preview && !attachment.problem && !!hub.chat.available
+                onTriggered:attachment.invoke("chart-preview")
+            }
+            Connections {
+                target:hub; enabled:attachment.chart
+                function onResult(kind,value) {
+                    if (kind==="chart-preview" && value.item===msg.row.id && value.file===attachment.modelData.id) {
+                        attachment.preview=value.url
+                        attachment.problem=value.error
+                    }
+                }
+            }
+            Rectangle {
+                visible:attachment.chart && !attachment.problem
+                Layout.fillWidth:true; Layout.maximumWidth:900
+                implicitHeight:Math.round(width*7/12)+2
+                color:"white"; radius:Theme.radius; border.color:Theme.line
+                Image {
+                    id:plot
+                    anchors.fill:parent; anchors.margins:4
+                    asynchronous:true; cache:false; fillMode:Image.PreserveAspectFit
+                    source:attachment.preview
+                    Accessible.name:attachment.modelData.chart_title||"数据图表"
+                    onStatusChanged:if(status===Image.Error)attachment.problem="无法显示原图。"
+                }
+                BusyIndicator { anchors.centerIn:parent; running:parent.visible && plot.status!==Image.Ready }
+            }
+            Caption { muted:true; text:attachment.problem; visible:!!text }
+            RowLayout {
+                Layout.fillWidth:true
+                Caption { text:attachment.modelData.name||attachment.modelData.path||"工作区文件" }
+                FileAction { visible:!!attachment.problem; text:"重试"; onClicked:{ attachment.preview=""; attachment.problem="" } }
+                FileAction { visible:!!attachment.modelData.openable; text:"打开"; onClicked:attachment.invoke("attachment-open") }
+                FileAction { text:"定位"; onClicked:attachment.invoke("attachment-reveal") }
+            }
         }
     }
     Repeater {

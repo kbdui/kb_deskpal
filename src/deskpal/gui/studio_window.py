@@ -370,7 +370,7 @@ class StudioChatSurface(StudioSurface):
             self._push_chat()
         elif action == "message-part":
             self._load_message_part(args)
-        elif action in {"attachment-open", "attachment-reveal"}:
+        elif action in {"attachment-open", "attachment-reveal", "chart-preview"}:
             self._workspace_attachment(action, args)
         elif action == "formatted-message":
             row = next((r for r in self._items() if r.get("id") == args.get("id")), None)
@@ -568,6 +568,23 @@ class StudioChatSurface(StudioSurface):
                    for item in self._items()):
             return
         identity = self.identity
+        if action == "chart-preview":
+            generation = self.generation
+
+            def display(data: dict) -> None:
+                if self.identity != identity or self.generation != generation or not self.attached:
+                    return
+                png = data.get("png")
+                self.port.publish("chart-preview", {
+                    "item": item_id, "file": attachment_id,
+                    "url": "data:image/png;base64," + png if png else "",
+                    "error": data.get("unavailable", "图表暂时无法加载。") if not png else "",
+                })
+
+            if not self.chat_coordinator.channel.send("workspace_chart_preview", {
+                    "conversation_id": identity, "item_id": item_id, "attachment_id": attachment_id}, display):
+                display({})
+            return
 
         def ready(data: dict[str, Any]) -> None:
             if self.identity != identity or "_error" in data:

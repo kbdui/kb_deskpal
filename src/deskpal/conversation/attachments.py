@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 import sqlite3
 from typing import Any
 
-_FILE_TOOLS = frozenset({"write_text", "python_to_file", "document_copy", "document_move", "screenshot_capture", "document_delete"})
+_FILE_TOOLS = frozenset({"write_text", "python_to_file", "plot_chart", "document_copy", "document_move", "screenshot_capture", "document_delete"})
 _DOCUMENT_SUFFIXES = frozenset({".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".pdf", ".docx", ".xlsx",
                                 ".pptx", ".odt", ".ods", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 
@@ -36,4 +36,7 @@ def workspace_files(conn: sqlite3.Connection, task_id: str) -> list[dict[str, An
         name = PurePosixPath(path).name
         files[path] = {'id': row['id'], 'path': path, 'name': name,
                        'openable': PurePosixPath(name).suffix.lower() in _DOCUMENT_SUFFIXES}
+        if tool == "plot_chart" and isinstance(output.get("chart_sha256"), str):
+            files[path]["chart_sha256"] = output["chart_sha256"]
+            files[path]["chart_title"] = output.get("title", name)
     return list(files.values())[:16]
