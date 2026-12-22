@@ -10,6 +10,7 @@ from types import TracebackType
 from typing import Any
 
 from deskpal._json import snapshot_json as _json_copy
+from deskpal._limits import DEFAULT_TOOL_STEPS
 from deskpal.execution_log import ExecutionLog, NullExecutionLog
 from deskpal.llm.diagnostics import failure as model_failure
 from deskpal.llm.errors import LLMError, RetryableLLMError
@@ -63,7 +64,7 @@ class AgentCore:
 
     def __init__(self, *, llm: LLMProvider, planner: Planner, tasks: TaskManager,
                  memory: MemoryManager, tools: ToolManager, workspace_dir: str | Path,
-                 max_tool_steps: int = 8, execution_log: ExecutionLog | None = None,
+                 max_tool_steps: int = DEFAULT_TOOL_STEPS, execution_log: ExecutionLog | None = None,
                  on_close: Callable[[], None] | None = None,
                  memory_runtime: MemoryRuntime | None = None,
                  journal: ExecutionJournalPort | None = None,

@@ -3,6 +3,7 @@
 from typing import Any, cast
 from time import monotonic
 
+from deskpal._limits import MAX_TOOL_ROUNDS, TOOL_LOOP_SECONDS
 from deskpal.agent.models import AgentResult, AuthorizationRequest
 from deskpal.planner.models import Plan
 from deskpal.sandbox.errors import PathViolation, PermissionDenied
@@ -36,7 +37,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
     round_index = journal.round_count(task_id) - len(journal.rejected_authorizations(task_id)) if journal else 0
     awaiting_reply = resuming and plan.action in {"clarify", "continue"}
     while True:
-        if round_index >= 8 or elapsed + monotonic() - started > 180:
+        if round_index >= MAX_TOOL_ROUNDS or elapsed + monotonic() - started >= TOOL_LOOP_SECONDS:
             return cast(AgentResult, core._fail(task_id,
                 "本任务已达到轮数或处理时长上限；已完成操作保留，请仅提出尚未完成的要求。", results, failure_code="round_limit"))
         group = all_calls[completed:]
@@ -156,13 +157,21 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
             "authorization_rejections": list(rejections),
             "completed_operations": [{"tool_name": item.tool_name, "call_id": item.call_id}
                                      for item in results if item.success and item.tool_name not in READ_ONLY_TOOLS]})
-        references.append({"kind": "execution_budget", "remaining_tool_steps": core.max_tool_steps - completed,
-            "remaining_rounds": max(0, 7 - round_index),
-            "remaining_seconds": max(0, int(180 - elapsed - monotonic() + started)),
-            "instruction": "不得超预算。长任务提前留一步用 work_checkpoint 续办，再结束本轮；无回执只说明剩余部分。"})
         staged = any(item.success and item.tool_name == 'work_checkpoint' for item in results)
+        remaining_rounds = MAX_TOOL_ROUNDS - round_index
+        remaining_seconds = TOOL_LOOP_SECONDS - elapsed - (monotonic() - started)
+        remaining_steps = core.max_tool_steps - completed
+        # The final observation still needs a reply, even when no more actions fit.
+        closing = staged or remaining_steps <= 0 or remaining_rounds <= 0 or remaining_seconds <= 0
         if staged:
-            references[-1].update(remaining_tool_steps=0, instruction="阶段续办已登记，只汇报当前阶段和剩余部分，不继续执行。")
+            instruction = "阶段续办已登记，只汇报当前阶段和剩余部分，不继续执行。"
+        elif closing:
+            instruction = "已无可用工具步骤。根据实际结果结束本轮，明确说明尚未完成的部分。"
+        else:
+            instruction = "不得超预算。长任务提前留一步用 work_checkpoint 续办，再结束本轮；无回执只说明剩余部分。"
+        references.append({"kind": "execution_budget", "remaining_tool_steps": 0 if closing else remaining_steps,
+            "remaining_rounds": 0 if closing else remaining_rounds,
+            "remaining_seconds": max(0, int(remaining_seconds)), "instruction": instruction})
         references = core._learning_references(task_id, references)
         contextual = getattr(core.planner, "plan_context", None)
         if not callable(contextual) or core._interaction is None:
@@ -173,7 +182,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                         {"round": round_index, "attempt": retry + 1, "observation_count": len(results)})
             try:
                 next_plan = core._plan_copy(contextual(request, memories=memories,
-                    tools=() if staged else core._planning_tools(task_id), references=references,
+                    tools=() if closing else core._planning_tools(task_id), references=references,
                     llm=core._interaction.calls(task_id, "planning")))
                 break
             except _retry_errors() as error:

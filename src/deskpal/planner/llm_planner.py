@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from deskpal._json import snapshot_json as _json_copy
+from deskpal._limits import DEFAULT_TOOL_STEPS
 from deskpal.llm.calls import planning_provider
 from deskpal.llm.budget import fit_references, MESSAGE_BYTES, REFERENCE_BYTES
 from deskpal.llm.models import ChatMessage, LLMResponse
@@ -133,7 +134,7 @@ def _instruction(*, origin: str, initial: bool, observation: Mapping[str, Any] |
 
 
 class LLMPlanner:
-    def __init__(self, llm: LLMProvider, *, max_tool_steps: int = 8) -> None:
+    def __init__(self, llm: LLMProvider, *, max_tool_steps: int = DEFAULT_TOOL_STEPS) -> None:
         if type(max_tool_steps) is not int or max_tool_steps <= 0:
             raise ValueError("max_tool_steps must be a positive integer")
         self.llm = planning_provider(llm)
@@ -171,8 +172,11 @@ class LLMPlanner:
                                spec.permission_level) for spec in tools)
         origin = next((str(data.get('kind')) for item in references if item.get('kind') == 'task_origin'
             and isinstance(data := item.get('data'), Mapping)), 'unspecified')
+        remaining = next((item.get('remaining_tool_steps') for item in references
+                          if item.get('kind') == 'execution_budget'), None)
+        max_steps = min(self.max_tool_steps, remaining) if type(remaining) is int else self.max_tool_steps
         native_search = getattr(provider, 'chat_with_web_search', None)
-        use_web = (web_allowed and repair_error is None and origin in {'user', 'proactive'} and callable(native_search)
+        use_web = (max_steps > 0 and web_allowed and repair_error is None and origin in {'user', 'proactive'} and callable(native_search)
                    and getattr(provider, 'supports_web_search', False) is True)
         # Flash may skip the web tool when sent alongside function schemas. For an
         # explicit public lookup, prioritize native search in the main decision;
@@ -192,7 +196,7 @@ class LLMPlanner:
             references = _ending_references(references)
         if local_continuation:
             specs = ()
-        system = _instruction(origin=origin, initial=initial, observation=observation, max_steps=self.max_tool_steps,
+        system = _instruction(origin=origin, initial=initial, observation=observation, max_steps=max_steps,
                               has_tools=bool(specs), repair_error=repair_error, finish_only=finish_only,
                               has_unorganized=any(item.get('kind') == 'unorganized_materials' for item in references))
         if {"run_python", "python_to_file"}.issubset(spec.name for spec in specs):
@@ -264,7 +268,7 @@ class LLMPlanner:
         try:
             if (finish_only or local_continuation) and isinstance(response, LLMResponse) and response.tool_calls:
                 raise PlanningOutputError('tool_calls', 'invalid_tool')
-            plan, normalized = parse(response, initial=initial, origin=origin, max_steps=self.max_tool_steps,
+            plan, normalized = parse(response, initial=initial, origin=origin, max_steps=max_steps,
                                      allow_local_continuation=local_continuation)
         except PlanningOutputError as error:
             diagnostic(dict(error.diagnostic(), planning_outcome='invalid'))

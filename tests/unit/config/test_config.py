@@ -269,7 +269,7 @@ def test_dotenv_uses_config_parent_with_process_then_dotenv_then_toml_priority(
     assert config.llm.timeout_seconds == 4.5
     assert config.sandbox.workspace_dir == settings / "dotenv-files"
     assert config.storage.data_dir == settings / "toml-data"
-    assert config.sandbox.max_file_bytes == 1_048_576
+    assert config.sandbox.max_file_bytes == 10_485_760
 
 
 def test_dotenv_does_not_mutate_injected_or_global_environment(
@@ -327,7 +327,7 @@ def test_dotenv_bare_entries_are_ignored_but_empty_values_remain_values(
     config = load_config()
     assert config.llm.provider == "deepseek"
     assert not config.llm.ready
-    assert config.agent.max_tool_steps == 8
+    assert config.agent.max_tool_steps == 32
     env_file.write_text("DESKPAL_LLM_PROVIDER=\n", encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config()

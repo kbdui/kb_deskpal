@@ -63,7 +63,37 @@ def app_model(tmp_path, monkeypatch):
         assert app.close(timeout=10)
 
 
-def test_budget_overflow_does_not_persist_unexecutable_plan_or_stop_worker(app_model):
+def test_long_job_uses_all_steps_then_finishes_without_tools(app_model):
+    app, model, probe = app_model
+    original = model.chat
+    budgets = []
+
+    def chat(messages, *, tools=()):
+        if not messages[0].content.startswith("[PLANNING]"):
+            return original(messages, tools=tools)
+        model.rounds += 1
+        for message in messages:
+            if message.content.startswith("[UNTRUSTED HISTORICAL REFERENCES]"):
+                rows = json.loads(message.content.split("\n", 1)[1])
+                budgets.extend(row for row in rows if row.get("kind") == "execution_budget")
+        if model.rounds <= 32:
+            assert tools
+            return LLMResponse("", (ToolCall("probe", {"value": str(model.rounds)}, "probe"),))
+        assert not tools
+        return LLMResponse("已完成全部观察。")
+
+    model.chat = chat
+    task = app.submit("依次观察 32 次")
+    result = app.wait(task.id, timeout=45)
+    assert result.status == TaskStatus.COMPLETED, result.error
+    assert probe.calls == [str(i) for i in range(1, 33)]
+    assert [b["remaining_tool_steps"] for b in budgets] == list(range(31, -1, -1))
+    assert [b["remaining_rounds"] for b in budgets] == list(range(31, -1, -1))
+    assert 180 < budgets[0]["remaining_seconds"] <= 600
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_budget_overflow_does_not_persist_unexecutable_plan_or_stop_worker(app_model, corrected):
     app, model, probe = app_model
     app.core.max_tool_steps = 3
     original = model.chat
@@ -72,16 +102,19 @@ def test_budget_overflow_does_not_persist_unexecutable_plan_or_stop_worker(app_m
         if messages[0].content.startswith('[PLANNING]'):
             inputs.append('\n'.join(item.content for item in messages))
             model.rounds += 1
-            if model.rounds <= 2:
+            if model.rounds == 3 and corrected:
+                assert "每组最多 1 步" in messages[0].content
+                return LLMResponse("", (ToolCall("probe", {"value": "last"}, "last"),))
+            if model.rounds <= 3:
                 return LLMResponse('', tuple(ToolCall('probe', {'value': f'{model.rounds}-{i}'}, str(i)) for i in range(2)))
             return LLMResponse('后续请求正常完成。')
         return original(messages, tools=tools)
     model.chat = chat
     task = app.submit('执行超过剩余预算的两组观察')
     result = app.wait(task.id, timeout=10)
-    assert result.status == TaskStatus.FAILED
-    assert len(probe.calls) == 2
-    assert len(app.journal.get_plan(task.id).plan.steps) == 2
+    assert result.status == (TaskStatus.COMPLETED if corrected else TaskStatus.FAILED)
+    assert probe.calls == ["1-0", "1-1"] + (["last"] if corrected else [])
+    assert len(app.journal.get_plan(task.id).plan.steps) == len(probe.calls)
     assert 'execution_budget' in inputs[-1]
     following = app.submit('继续普通聊天')
     assert app.wait(following.id, timeout=10).status == TaskStatus.COMPLETED
@@ -134,7 +167,8 @@ def test_legacy_overflow_plan_cannot_be_confirmed_or_stop_worker(app_model):
     task = app.submit('构造旧版超限待确认任务')
     assert app.wait(task.id, timeout=10).status == TaskStatus.WAITING
     prior = app.journal.get_plan(task.id)
-    app.journal.save_round(task.id, Plan('', tuple(ToolCall('probe', {'value': str(i)}, str(i)) for i in range(8))),
+    extra = tuple(ToolCall('probe', {'value': str(i)}, str(i)) for i in range(app.core.max_tool_steps))
+    app.journal.save_round(task.id, Plan('', extra),
                           tuple(app.tools.list_tools()), str(app.core.workspace_dir), prior.memory_refs)
     review = app.task_review(task.id)
     assert 'confirm' not in review['available_actions']

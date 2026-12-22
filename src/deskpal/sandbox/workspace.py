@@ -8,6 +8,7 @@ import stat
 from pathlib import Path, PureWindowsPath
 
 from deskpal.tools.models import PermissionLevel, ToolContext, ToolSpec
+from deskpal._limits import DEFAULT_WORKSPACE_BYTES
 
 from .errors import PathViolation, PermissionDenied
 
@@ -18,7 +19,7 @@ _DEVICE = re.compile(r"^(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]
 class WorkspaceSandbox:
     """Application policy; it does not isolate malicious plugins or OS races."""
 
-    def __init__(self, workspace_dir: str | Path, *, max_file_bytes: int = 1_048_576) -> None:
+    def __init__(self, workspace_dir: str | Path, *, max_file_bytes: int = DEFAULT_WORKSPACE_BYTES) -> None:
         if type(max_file_bytes) is not int or max_file_bytes <= 0:
             raise ValueError("max_file_bytes must be a positive integer")
         self._root = Path(workspace_dir).resolve()

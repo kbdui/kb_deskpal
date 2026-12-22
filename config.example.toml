@@ -11,13 +11,15 @@ timeout_seconds = 30.0
 
 [sandbox]
 workspace_dir = "workspace"
-max_file_bytes = 1048576
+# 工作区单文件默认 10 MiB。文本工具和表格输入仍有独立限制。
+max_file_bytes = 10485760
 
 [storage]
 data_dir = "data"
 
 [agent]
-max_tool_steps = 8
+# 单任务所有轮次合计的工具调用步数。
+max_tool_steps = 32
 
 [scheduling]
 poll_interval_seconds = 1.0

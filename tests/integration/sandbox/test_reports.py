@@ -94,6 +94,22 @@ def test_original_and_transformed_tables_stay_separate(reports):
     assert len(original.rows) == 3 and counts.cell(1, 0).text == "2"
 
 
+def test_document_byte_limit_and_publication(reports, monkeypatch):
+    from deskpal.tools import report_pdf
+    manager, ctx, _ = reports
+    # Inject exact output lengths, independent of fonts and compression.
+    limit = 10 * 1024 * 1024
+    call = report("pdf", dict(text="边界测试"))
+    path = ctx.workspace_dir / "销售.pdf"
+    monkeypatch.setattr(report_pdf, "render", lambda *_: b"x" * (limit + 1))
+    rejected = manager.execute(call, ctx)
+    assert not rejected.success and "10 MiB" in rejected.error
+    assert not path.exists()
+    monkeypatch.setattr(report_pdf, "render", lambda *_: b"x" * limit)
+    result = manager.execute(call, ctx)
+    assert result.success and result.output["bytes_written"] == path.stat().st_size == limit
+
+
 def test_pdf_pagination(reports):
     manager, ctx, _ = reports
     result = manager.execute(report("pdf", dict(csv_text="名称,数量\n"+"样本,12\n"*90)), ctx)

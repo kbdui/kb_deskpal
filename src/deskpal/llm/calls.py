@@ -10,6 +10,7 @@ from uuid import uuid4
 from time import monotonic
 
 from deskpal.tools.models import ToolResult, ToolSpec
+from deskpal._limits import model_call_limit
 
 from .errors import LLMError
 from .models import ChatMessage, LLMResponse
@@ -76,7 +77,7 @@ class ModelCallGateway:
         with self._lock:
             key = (task_id, purpose)
             count = sum(1 for task, item in self._attempts if task == task_id and item.split(":")[0] == purpose)
-            if count >= (24 if purpose == "planning" else 3 if purpose == "memory_evaluation" else 8 if purpose == 'plugin_expression' else 1):
+            if count >= model_call_limit(purpose):
                 raise LLMError("Model call budget exhausted")
             call_id = str(uuid4())
             self._attempts[(task_id, purpose + ":" + str(count))] = call_id

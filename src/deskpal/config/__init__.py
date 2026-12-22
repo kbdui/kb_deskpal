@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import dotenv_values
 
+from deskpal._limits import DEFAULT_TOOL_STEPS, DEFAULT_WORKSPACE_BYTES
+
 
 DEEPSEEK_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-flash"
@@ -88,7 +90,7 @@ class LLMConfig:
 @dataclass(frozen=True)
 class SandboxConfig:
     workspace_dir: Path = Path("workspace")
-    max_file_bytes: int = 1_048_576
+    max_file_bytes: int = DEFAULT_WORKSPACE_BYTES
 
 
 @dataclass(frozen=True)
@@ -98,7 +100,7 @@ class StorageConfig:
 
 @dataclass(frozen=True)
 class AgentConfig:
-    max_tool_steps: int = 8
+    max_tool_steps: int = DEFAULT_TOOL_STEPS
 
 
 @dataclass(frozen=True)
@@ -396,9 +398,9 @@ def load_config(path: str | Path | None = None, *, environ: Mapping[str, str] | 
     return AppConfig(
         llm=replace(connection, api_key=api_key, base_url=base_url),
         sandbox=SandboxConfig(directory("sandbox", "workspace_dir", "workspace", "DESKPAL_WORKSPACE_DIR"),
-                              positive_number("sandbox", "max_file_bytes", 1_048_576, "DESKPAL_MAX_FILE_BYTES", True)),
+                              positive_number("sandbox", "max_file_bytes", DEFAULT_WORKSPACE_BYTES, "DESKPAL_MAX_FILE_BYTES", True)),
         storage=StorageConfig(directory("storage", "data_dir", "data", "DESKPAL_DATA_DIR")),
-        agent=AgentConfig(positive_number("agent", "max_tool_steps", 8, "DESKPAL_MAX_TOOL_STEPS", True)),
+        agent=AgentConfig(positive_number("agent", "max_tool_steps", DEFAULT_TOOL_STEPS, "DESKPAL_MAX_TOOL_STEPS", True)),
         scheduling=SchedulingConfig(poll_interval),
         screenshot=ScreenshotConfig(positive_number(
             "screenshot", "max_pixels", 16_000_000, "DESKPAL_SCREENSHOT_MAX_PIXELS", True)),

@@ -10,6 +10,7 @@ from .models import WorkflowBlocked
 from .store import WorkflowStore, canonical
 from .tasks import dependency_ref
 from deskpal.llm.diagnostics import sanitize
+from deskpal._limits import model_call_limit
 
 
 _PURPOSES = frozenset({"context_understanding", "planning", "expression", "memory_evaluation", "plugin_expression"})
@@ -194,7 +195,7 @@ class HumanizationStore:
     def reserve_call(self, task_id: str, purpose: str, limit: int = 1) -> str:
         if purpose not in _PURPOSES or type(limit) is not int or not 1 <= limit <= 1:
             raise ValueError("Callers cannot override the host model-call budget")
-        limit = 24 if purpose == "planning" else 3 if purpose == "memory_evaluation" else 8 if purpose == 'plugin_expression' else 1
+        limit = model_call_limit(purpose)
         with self.store.transaction() as conn:
             self.store.check_dependencies(conn, task_id)
             self.store.check_context_dependencies(conn, task_id, purpose)

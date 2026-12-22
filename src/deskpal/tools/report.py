@@ -8,6 +8,7 @@ import re
 from typing import Any
 from unicodedata import category, east_asian_width
 
+from deskpal._limits import MAX_DOCUMENT_BYTES
 from deskpal.sandbox.errors import IsolationError
 from .models import PermissionLevel, ToolCall, ToolContext, ToolResult, ToolSpec
 from .table_data import Plot, Table
@@ -95,7 +96,7 @@ class ReportTool:
         return ToolSpec("create_document",
             "按 path 后缀新建 .docx / .xlsx / .pdf 并随聊天交付。sections 按序，每节可有 heading、纯文本 text、"
             "一张表和基于该表的 chart。表格来源和 transform 同 analyze_table。Excel 每节一个工作表，"
-            "Word/PDF 每表最多 8 列。最多 4 张表。不使用 HTML、公式或宏。",
+            "Word/PDF 每表最多 8 列。最多 4 张表，单份文件最多 10 MiB，工作区限制更小时取较小值。不使用 HTML、公式或宏。",
             {"type": "object", "additionalProperties": False, "required": ["path", "title", "sections"],
              "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 512},
                             "title": {"type": "string", "minLength": 1, "maxLength": 100},
@@ -153,8 +154,12 @@ class ReportTool:
             raise IsolationError("实验环境缺少对应的文档生成依赖。") from exc
         except Exception as exc:
             raise IsolationError("文档排版失败，请缩短正文或表格，未写入文件。") from exc
-        if not blob or len(blob) > min(broker.workspace.max_file_bytes, 1 << 20):
-            raise IsolationError("文档为空或超过工作区大小限制（最多 1 MiB），请减少图表或拆分。")
+        if not blob:
+            raise IsolationError("生成的文档为空，未写入文件。")
+        limit = min(broker.workspace.max_file_bytes, MAX_DOCUMENT_BYTES)
+        if len(blob) > limit:
+            cap = f"{limit // (1 << 20)} MiB" if limit % (1 << 20) == 0 else f"{limit:,} 字节"
+            raise IsolationError(f"文档超过当前上限（{cap}），请减少图表或拆分。")
         call = ToolCall("create_document", arguments, context.call_id)
 
         def authorize():
