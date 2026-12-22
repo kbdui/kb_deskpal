@@ -50,20 +50,15 @@ class ExecutionContext:
     goal_id: str = ''
     goal_revision: int = 0
     root_is_desktop: bool = False
+    trigger_kind: str = 'ordinary'
 
     @property
     def desktop(self) -> bool:
-        return self.origin == 'user' and self.basis == DESKTOP_USER
+        return self.origin == 'user' and self.trigger_kind == 'desktop'
 
     @property
     def free_reflection(self) -> bool:
-        if self.origin != 'proactive' or self.goal_id:
-            return False
-        try:
-            data = json.loads(self.basis)
-        except ValueError:
-            return False
-        return isinstance(data, dict) and data.get('opportunity') == 'free'
+        return self.origin == 'proactive' and not self.goal_id and self.trigger_kind == 'free_reflection'
 
     @property
     def tool_delivery(self) -> bool:
@@ -99,13 +94,14 @@ def resolve_execution(db: sqlite3.Connection, task_id: str) -> ExecutionContext:
         return ExecutionContext(task_id, 'plugin', '受管插件渠道事件',
                                 conversation_id=channel.session_id, channel=channel)
     row = db.execute(
-        """SELECT o.kind,o.basis,t.conversation_id,t.epoch
+        """SELECT o.kind,o.basis,o.trigger_kind,t.conversation_id,t.epoch
            FROM (SELECT ? AS task_id) seed LEFT JOIN task_origin o USING(task_id)
            LEFT JOIN turn_ref t USING(task_id)""", (task_id,),
     ).fetchone()
     # 一次性请求用 single:<任务号> 关联内部记录，没有可发布的持久聊天会话。
     identity = row['conversation_id'] or ''
-    turn = dict(conversation_id='' if identity == 'single:' + task_id else identity, epoch=row['epoch'] or 0)
+    turn = dict(conversation_id='' if identity == 'single:' + task_id else identity, epoch=row['epoch'] or 0,
+                trigger_kind=row['trigger_kind'] or 'ordinary')
     if row['kind'] is None:
         return ExecutionContext(task_id, 'user', **turn)
     if row['kind'] == 'user':
@@ -114,7 +110,7 @@ def resolve_execution(db: sqlite3.Connection, task_id: str) -> ExecutionContext:
         raise WorkflowBlocked('无法确定任务来源')
     run = db.execute(
         """SELECT r.attention_id,a.method,s.root_task,w.origin,s.number,g.goal_id,g.revision,
-                  o.kind AS root_kind,o.basis AS root_basis
+                  o.kind AS root_kind,o.trigger_kind AS root_trigger
            FROM attention_run r LEFT JOIN attention a ON a.id=r.attention_id
            LEFT JOIN work_stage s USING(attention_id) LEFT JOIN work_item w USING(root_task)
            LEFT JOIN task_origin o ON o.task_id=w.root_task
@@ -126,5 +122,5 @@ def resolve_execution(db: sqlite3.Connection, task_id: str) -> ExecutionContext:
         task_id, 'proactive', row['basis'], **turn, attention_id=run['attention_id'],
         method=run['method'] or '', root_task=run['root_task'] or '', work_origin=run['origin'] or '',
         stage=run['number'] or 0, goal_id=run['goal_id'] or '', goal_revision=run['revision'] or 0,
-        root_is_desktop=run['root_kind'] == 'user' and run['root_basis'] == DESKTOP_USER,
+        root_is_desktop=run['root_kind'] == 'user' and run['root_trigger'] == 'desktop',
     )

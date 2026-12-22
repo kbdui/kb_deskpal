@@ -1,7 +1,8 @@
 """角色 schema 4：独立记录和可查询的范围，不保存第二份聚合人格。"""
 import sqlite3
 
-VERSION = 4
+from deskpal.database_versions import COMPANION_VERSION as VERSION
+
 SCHEMA = (
     "CREATE TABLE role_meta(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL CHECK(revision>=1),reset_epoch INTEGER NOT NULL CHECK(reset_epoch>=0))",
     "CREATE TABLE character_card(slot INTEGER PRIMARY KEY CHECK(slot=1) REFERENCES role_meta(id),id TEXT NOT NULL UNIQUE CHECK(length(id)=32),revision INTEGER NOT NULL CHECK(revision>=1),text TEXT NOT NULL CHECK(length(trim(text))>0 AND length(CAST(text AS BLOB))<=8192),use_policy TEXT NOT NULL CHECK(use_policy IN ('cloud_allowed','local_only')),origin TEXT NOT NULL CHECK(origin IN ('default','user','legacy_import')))",

@@ -1,19 +1,16 @@
-"""HM07: frozen schema 1 fixtures, real SQLite upgrades and split-store recovery.
+"""冻结的第一版建表语句，验证真实的旧计划、旧角色与分库回滚。"""
 
-Workflow DDL is copied from HEAD's schema 1 store, rather than creating a new
-schema 2 database and changing its version. Companion DDL is the original
-four-table schema retained in repository.py. All content is synthetic.
-"""
-
+from contextlib import closing
 from hashlib import sha256
 import json
 import sqlite3
 
 import pytest
 
-from deskpal.application import create_application
 from deskpal.companion import CompanionRuntime, CompanionStorageError
-from deskpal.config import AppConfig, LLMConfig, SandboxConfig, StorageConfig
+from deskpal.companion import repository
+from deskpal.companion.schema import VERSION as ROLE_VERSION
+from deskpal.workflow.migrations import SCHEMA_VERSION
 from deskpal.tasks.models import TaskStatus
 from deskpal.workflow import ExecutionJournal, PersistentTaskManager, WorkflowStore
 
@@ -51,7 +48,7 @@ def encode(value):
 
 
 def read_rows(path, query):
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         return connection.execute(query).fetchall()
 
 
@@ -114,86 +111,49 @@ def assert_legacy_plan(store, canonical_plan, digest):
     return review
 
 
-def test_hm07_real_schema_one_upgrade_preserves_waiting_hash_history_budget_and_unique_backups(legacy_stores):
+def test_schema_one_preserves_waiting_plan_and_imports_legacy_settings(legacy_stores):
     data, workflow_path, companion_path, canonical_plan, digest = legacy_stores
-    before = companion_rows(companion_path)
     for _ in range(2):
-        store = WorkflowStore(workflow_path)
-        try:
+        with closing(WorkflowStore(workflow_path)) as store:
             review = assert_legacy_plan(store, canonical_plan, digest)
             assert review["task"].status == TaskStatus.WAITING
             assert PersistentTaskManager(store).get(TASK_ID).request == "synthetic request"
             assert read_rows(workflow_path, "SELECT privacy_epoch FROM task") == [(0,)]
-            assert read_rows(workflow_path, "SELECT version FROM schema_version") == [(3,)]
-        finally:
-            store.close()
-        runtime = CompanionRuntime(companion_path, wall_clock=lambda: NOW, monotonic_clock=lambda: 100.0)
-        try:
-            snapshot = runtime.interaction_snapshot()
-            assert snapshot["cloud_permissions"] == dict.fromkeys(("custom_persona", "preferences", "cue", "affect", "history"), False)
-            assert snapshot["identity_use_policy"] == "local_only"
-            assert runtime.snapshot()["persona"]["version"] == 2
-            assert runtime.snapshot()["preferences"]["persistent"] == {"verbosity": "brief", "humor_allowed": False}
-        finally:
-            runtime.close()
-        assert companion_rows(companion_path) == before
-    workflow_backups = list(data.glob("workflow.sqlite3.schema-1-*.backup"))
-    companion_backups = list(data.glob("companion.sqlite3.schema1.*.bak"))
-    assert len(workflow_backups) == len(companion_backups) == 1
-    assert read_rows(workflow_backups[0], "SELECT version FROM schema_version") == [(1,)]
-    assert read_rows(workflow_backups[0], "SELECT hash,canonical_json FROM immutableplan") == [(digest, canonical_plan)]
-    assert read_rows(companion_backups[0], "PRAGMA user_version") == [(1,)]
-    assert companion_rows(companion_backups[0]) == before
+            assert read_rows(workflow_path, "SELECT version FROM schema_version") == [(SCHEMA_VERSION,)]
+        with closing(CompanionRuntime(companion_path)) as runtime:
+            state = runtime._repository.load()
+            card = state["card"]
+            assert card["origin"] == "legacy_import" and card["use_policy"] == "local_only"
+            imported = json.loads(card["text"].split("\n", 1)[1])
+            assert imported["原明确要求"]["persistent"] == {"verbosity": "brief", "humor_allowed": False}
+            assert state["emotion"] is None
+        assert read_rows(companion_path, "PRAGMA user_version") == [(ROLE_VERSION,)]
+    backup, = data.glob("workflow.sqlite3.schema-1-*.backup")
+    assert read_rows(backup, "SELECT version FROM schema_version") == [(1,)]
+    assert read_rows(backup, "SELECT hash,canonical_json FROM immutableplan") == [(digest, canonical_plan)]
 
 
-def test_hm07_workflow_upgraded_companion_failure_keeps_original_and_recovers(legacy_stores, monkeypatch, tmp_path):
-    from deskpal.application import factory
-    from deskpal.companion import repository
-
+def test_workflow_upgraded_companion_failure_keeps_original_and_recovers(legacy_stores, monkeypatch):
     data, workflow_path, companion_path, canonical_plan, digest = legacy_stores
     before = companion_rows(companion_path)
-    store = WorkflowStore(workflow_path)
-    try:
+    with closing(WorkflowStore(workflow_path)) as store:
         assert_legacy_plan(store, canonical_plan, digest)
-    finally:
-        store.close()
-    config = AppConfig(llm=LLMConfig(provider="offline"), storage=StorageConfig(data),
-                       sandbox=SandboxConfig(tmp_path / "workspace"))
-    original = repository.migrate_interaction
-    # A fixed startup clock isolates migration preservation from the separately
-    # tested clock-anomaly policy, which legitimately rebases old budget dates.
-    monkeypatch.setattr(factory, "CompanionRuntime", lambda *args, **kwargs: CompanionRuntime(
-        *args, **kwargs, wall_clock=lambda: NOW, monotonic_clock=lambda: 100.0))
 
-    def fail_interaction(connection, path, **parameters):
-        assert read_rows(workflow_path, "SELECT version FROM schema_version") == [(3,)]
+    def fail_validation(connection):
+        assert read_rows(workflow_path, "SELECT version FROM schema_version") == [(SCHEMA_VERSION,)]
         raise sqlite3.OperationalError("synthetic companion migration failure")
 
     with monkeypatch.context() as injected:
-        injected.setattr(repository, "migrate_interaction", fail_interaction)
-        with create_application(config) as application:
-            assert "companion_storage_unavailable" in application.companion_snapshot()["warnings"]
-            assert_legacy_plan(application.store, canonical_plan, digest)
-            assert application.tasks.get(TASK_ID).status == TaskStatus.NEEDS_REVIEW
-    assert repository.migrate_interaction is original
+        injected.setattr(repository, "validate_schema", fail_validation)
+        with pytest.raises(CompanionStorageError):
+            CompanionRuntime(companion_path)
     assert companion_rows(companion_path) == before
     assert read_rows(companion_path, "PRAGMA user_version") == [(1,)]
-    assert read_rows(companion_path, "SELECT name FROM sqlite_master WHERE name='interaction_settings'") == []
-    failed_backup = list(data.glob("companion.sqlite3.schema1.*.bak"))
-    assert len(failed_backup) == 1 and companion_rows(failed_backup[0]) == before
-    backup_digest = sha256(failed_backup[0].read_bytes()).hexdigest()
-    # Complete the failed component against an unchanged clock, then exercise
-    # ordinary production reopen. No version downgrade or backup replacement.
-    runtime = CompanionRuntime(companion_path, wall_clock=lambda: NOW, monotonic_clock=lambda: 100.0)
-    runtime.close()
-    with create_application(config) as application:
-        assert "companion_storage_unavailable" not in application.companion_snapshot()["warnings"]
-        assert_legacy_plan(application.store, canonical_plan, digest)
-        assert application.tasks.get(TASK_ID).status == TaskStatus.NEEDS_REVIEW
-        assert not any(application.interaction_snapshot()["cloud_permissions"].values())
-    backups = list(data.glob("companion.sqlite3.schema1.*.bak"))
-    assert len(backups) == 2 and len({path.name for path in backups}) == 2
-    assert sha256(failed_backup[0].read_bytes()).hexdigest() == backup_digest
+    assert read_rows(companion_path, "SELECT name FROM sqlite_master WHERE name='role_meta'") == []
+    CompanionRuntime(companion_path).close()
+    assert read_rows(companion_path, "PRAGMA user_version") == [(ROLE_VERSION,)]
+    with closing(WorkflowStore(workflow_path)) as store:
+        assert_legacy_plan(store, canonical_plan, digest)
     assert len(list(data.glob("workflow.sqlite3.schema-1-*.backup"))) == 1
 
 
@@ -213,7 +173,7 @@ def test_hm07_unknown_schema_refused_without_rewrite_or_backup(tmp_path, compone
             WorkflowStore(path)
     else:
         with pytest.raises(CompanionStorageError):
-            CompanionRuntime(path, wall_clock=lambda: NOW, monotonic_clock=lambda: 100.0)
+            CompanionRuntime(path)
     assert read_rows(path, "SELECT content FROM sentinel") == [("synthetic original",)]
     assert read_rows(path, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name") == (
         [("schema_version",), ("sentinel",)] if component == "workflow" else [("sentinel",)])

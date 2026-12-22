@@ -15,49 +15,11 @@ from uuid import uuid4
 from deskpal.tasks.models import utc_now
 
 from .models import AuditEvent, DependencyRef, WorkflowBlocked
-from .migrations import SCHEMA_VERSION, migrate_schema_1, migrate_schema_2
-from .schema_v4 import migrate_schema_3, validate as validate_schema_4
-from .schema_v5 import migrate_schema_4, validate as validate_schema_5
-from .schema_v6 import migrate_schema_5, validate as validate_schema_6
-from .schema_v7 import migrate_schema_6, validate as validate_schema_7
-from .schema_v8 import migrate_schema_7, validate as validate_schema_8
-from .schema_v9 import migrate_schema_8, validate as validate_schema_9
-from .schema_v10 import migrate_schema_9, validate as validate_schema_10
-from .schema_v11 import migrate_schema_10, validate as validate_schema_11
-from .schema_v12 import migrate_schema_11, validate as validate_schema_12
-from .schema_v13 import migrate_schema_12, validate as validate_schema_13
-from .schema_v14 import migrate_schema_13, validate as validate_schema_14
+from .migrations import SCHEMA_1 as _SCHEMA, SCHEMA_VERSION, read_version, upgrade
 
 
 def canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-_SCHEMA = (
-    "CREATE TABLE schema_version(version INTEGER NOT NULL)",
-    "INSERT INTO schema_version VALUES(1)",
-    "CREATE TABLE task(id TEXT PRIMARY KEY,request TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,result TEXT,error TEXT,revision INTEGER NOT NULL DEFAULT 1,cancel_requested INTEGER NOT NULL DEFAULT 0,use_policy TEXT NOT NULL DEFAULT 'cloud_allowed',scrubbed INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE submission(sequence INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL UNIQUE REFERENCES task(id),status TEXT NOT NULL DEFAULT 'Queued')",
-    "CREATE TABLE command(id TEXT PRIMARY KEY,payload_hash TEXT NOT NULL,task_id TEXT NOT NULL REFERENCES task(id))",
-    "CREATE TABLE immutableplan(id TEXT PRIMARY KEY,task_id TEXT NOT NULL UNIQUE REFERENCES task(id),hash TEXT NOT NULL,canonical_json TEXT NOT NULL,scrubbed INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE attempt(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES task(id),step_index INTEGER NOT NULL,status TEXT NOT NULL,result TEXT,review_verdict TEXT,review_evidence TEXT,UNIQUE(task_id,step_index))",
-    "CREATE TABLE dependency(task_id TEXT NOT NULL REFERENCES task(id),kind TEXT NOT NULL,object_id TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(task_id,kind,object_id))",
-    "CREATE INDEX dependency_object ON dependency(kind,object_id)",
-    "CREATE TABLE dependency_version(kind TEXT NOT NULL,object_id TEXT NOT NULL,revision INTEGER NOT NULL,active INTEGER NOT NULL,use_policy TEXT NOT NULL,PRIMARY KEY(kind,object_id))",
-    "CREATE TABLE audit_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,event TEXT NOT NULL,task_id TEXT,data TEXT NOT NULL,delivered INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE deletionjob(id TEXT PRIMARY KEY,memory_id TEXT NOT NULL,expected_revision INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'Pending')",
-    "CREATE TABLE memory_block(memory_id TEXT PRIMARY KEY)",
-)
-
-# Additive access paths for recognized schema 1 databases, including upgrades.
-# Existing histories pay the index-build cost once during owned startup, inside
-# the initialization transaction; snapshot reads never create or rebuild them.
-_PRESENTATION_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS audit_task_event ON audit_outbox(task_id,event,sequence)",
-    "CREATE INDEX IF NOT EXISTS task_presentation_status ON task(status,updated_at DESC,id DESC)",
-    "CREATE INDEX IF NOT EXISTS task_presentation_latest ON task(updated_at DESC,id DESC)",
-    "CREATE INDEX IF NOT EXISTS submission_presentation_status ON submission(status,sequence,task_id)",
-)
 
 
 class WorkflowStore:
@@ -80,75 +42,13 @@ class WorkflowStore:
         self._conn.row_factory = sqlite3.Row
         try:
             self._conn.execute("PRAGMA foreign_keys=ON")
-            exists = self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'").fetchone()
-            if exists:
-                versions = self._conn.execute("SELECT version FROM schema_version").fetchall()
-                if len(versions) != 1 or versions[0][0] not in range(1, SCHEMA_VERSION + 1):
-                    raise ValueError("Unsupported workflow schema version")
-                if versions[0][0] < SCHEMA_VERSION:
-                    self.backup(self.path.with_name(self.path.name + ".schema-" + str(versions[0][0]) + "-" + uuid4().hex + ".backup"))
+            version = read_version(self._conn)
+            if 0 < version < SCHEMA_VERSION:
+                self.backup(self.path.with_name(f"{self.path.name}.schema-{version}-{uuid4().hex}.backup"))
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=FULL")
             with self.transaction() as conn:
-                exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'").fetchone()
-                if exists:
-                    rows = conn.execute("SELECT version FROM schema_version").fetchall()
-                    if len(rows) != 1 or rows[0][0] not in range(1, SCHEMA_VERSION + 1):
-                        raise ValueError("Unsupported workflow schema version")
-                    if rows[0][0] == 1:
-                        migrate_schema_1(conn)
-                    if rows[0][0] in {1, 2}:
-                        migrate_schema_2(conn)
-                    if rows[0][0] in {1, 2, 3}:
-                        migrate_schema_3(conn)
-                    if rows[0][0] in {1, 2, 3, 4}:
-                        migrate_schema_4(conn)
-                    if rows[0][0] in {1, 2, 3, 4, 5}:
-                        migrate_schema_5(conn)
-                    if rows[0][0] <= 6:
-                        migrate_schema_6(conn)
-                    if rows[0][0] <= 7:
-                        migrate_schema_7(conn)
-                    if rows[0][0] <= 8:
-                        migrate_schema_8(conn)
-                    if rows[0][0] <= 9:
-                        migrate_schema_9(conn)
-                else:
-                    tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
-                    if tables:
-                        raise ValueError("Workflow database has no recognized schema version")
-                    for statement in _SCHEMA:
-                        conn.execute(statement)
-                    migrate_schema_1(conn)
-                    migrate_schema_2(conn)
-                    migrate_schema_3(conn)
-                    migrate_schema_4(conn)
-                    migrate_schema_5(conn)
-                    migrate_schema_6(conn)
-                    migrate_schema_7(conn)
-                    migrate_schema_8(conn)
-                    migrate_schema_9(conn)
-                if not exists or rows[0][0] <= 10:
-                    migrate_schema_10(conn)
-                if not exists or rows[0][0] <= 11:
-                    migrate_schema_11(conn)
-                if not exists or rows[0][0] <= 12:
-                    migrate_schema_12(conn)
-                if not exists or rows[0][0] <= 13:
-                    migrate_schema_13(conn)
-                for statement in _PRESENTATION_INDEXES:
-                    conn.execute(statement)
-                validate_schema_4(conn)
-                validate_schema_5(conn, attention_extensions=frozenset({'repeat_hours'}))
-                validate_schema_6(conn)
-                validate_schema_7(conn)
-                validate_schema_8(conn)
-                validate_schema_9(conn)
-                validate_schema_10(conn)
-                validate_schema_11(conn)
-                validate_schema_12(conn)
-                validate_schema_13(conn)
-                validate_schema_14(conn)
+                upgrade(conn, version)
                 # A previous process cannot know whether a reserved request was
                 # sent. Its slot remains consumed and recovery never retries it.
                 conn.execute("UPDATE model_call_diagnostic SET finished_at=?,metadata=json_set(metadata,'$.error_code','interrupted') "
@@ -397,6 +297,8 @@ class WorkflowStore:
                 output = sqlite3.connect(str(temporary))
                 try:
                     self._conn.backup(output)
+                    if output.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
+                        raise ValueError("Workflow backup failed integrity check")
                 finally:
                     output.close()
                 # os.link is create-new on both Windows and POSIX. In contrast,

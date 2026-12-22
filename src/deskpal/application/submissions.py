@@ -56,7 +56,7 @@ class SubmissionService:
             if conversation_id is not None:
                 assert expected_conversation_epoch is not None
                 if desktop_user and self.turns.turn(task.id) is None:
-                    self.journal.set_origin(task.id, "user", DESKTOP_USER)
+                    self.journal.set_origin(task.id, "user", DESKTOP_USER, desktop=True)
                 self.conversations.bind(task.id, conversation_id,
                     expected_conversation_epoch, command_id=submission_command)
                 from deskpal.conversation.uploads import bind

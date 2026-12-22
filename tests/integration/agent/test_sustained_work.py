@@ -188,12 +188,9 @@ def test_desktop_stage_limit_and_no_requeue_loop(host):
 def test_upgrade_v12_retains_existing_records(tmp_path):
     from deskpal.workflow.store import WorkflowStore
     path = tmp_path / 'old.sqlite3'
-    with closing(WorkflowStore(path)) as old:
-        with old.transaction() as db:
-            for table in ('work_resource', 'work_stage', 'work_item', 'topic_visit'):
-                db.execute('DROP TABLE ' + table)
-            db.execute("INSERT INTO proactive_meta VALUES('upgrade_marker','kept')")
-            db.execute('UPDATE schema_version SET version=12')
+    from tests.support.database import workflow_at
+    with workflow_at(path, 12) as db:
+        db.execute("INSERT INTO proactive_meta VALUES('upgrade_marker','kept')")
     with closing(WorkflowStore(path)) as upgraded:
         with upgraded.read_connection() as db:
             assert db.execute("SELECT value FROM proactive_meta WHERE key='upgrade_marker'").fetchone()[0] == 'kept'

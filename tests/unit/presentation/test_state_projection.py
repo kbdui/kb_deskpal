@@ -10,6 +10,7 @@ import pytest
 from deskpal.presentation import PresentationSnapshot, expression_for_status, status_label
 from deskpal.tasks.models import TaskStatus
 from deskpal.workflow import PersistentTaskManager, WorkflowStore
+from deskpal.workflow.migrations import SCHEMA_VERSION
 
 
 @pytest.fixture
@@ -195,7 +196,7 @@ def test_existing_current_schema_gains_indexes_once_without_changing_tables(work
     reopened = WorkflowStore(store.path)
     try:
         with reopened.transaction() as conn:
-            assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 5
+            assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
             assert [tuple(row) for row in conn.execute(
                 "SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name")] == [tuple(row) for row in tables]
             actual = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}

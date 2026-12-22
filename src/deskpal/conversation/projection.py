@@ -13,7 +13,7 @@ def quiet_reflection_failure(conn: sqlite3.Connection, task_id: str) -> bool:
     return conn.execute("""SELECT 1 FROM task_origin o JOIN task t ON t.id=o.task_id
         WHERE o.task_id=? AND o.kind='proactive'
           AND (EXISTS(SELECT 1 FROM audit_outbox e WHERE e.task_id=o.task_id AND e.event='character_reflection_submitted')
-               OR (json_valid(o.basis) AND json_extract(o.basis,'$.purpose')='reflection'))
+               OR o.trigger_kind IN ('reflection','free_reflection'))
           AND coalesce(json_array_length(t.result,'$.tool_results'),0)=0
           AND NOT EXISTS(SELECT 1 FROM attempt a WHERE a.task_id=o.task_id)
           AND NOT EXISTS(SELECT 1 FROM conversation_exchange x WHERE x.task_id=o.task_id)

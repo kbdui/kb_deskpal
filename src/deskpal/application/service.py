@@ -31,7 +31,6 @@ from deskpal.proactive.policy import NotificationPolicy
 from deskpal.proactive.coordinator import ProactiveCoordinator
 from deskpal.work.resources import workspace_key
 from deskpal.workflow.control import TaskControl
-from deskpal.workflow.execution import DESKTOP_USER
 from deskpal.scheduling import SchedulingService
 from deskpal.tasks.models import Task, TaskStatus
 from deskpal.tools.manager import BuiltinToolManager
@@ -398,11 +397,11 @@ class ApplicationService:
 
     def revoke_desktop_workspace_edit(self, task_id: str) -> None:
         with self.store.transaction() as db:
-            db.execute("DELETE FROM task_origin WHERE task_id=? AND kind='user' AND basis=?",
-                       (task_id, DESKTOP_USER))
-            db.execute("""DELETE FROM task_origin WHERE kind='user' AND basis=? AND task_id IN
+            db.execute("DELETE FROM task_origin WHERE task_id=? AND kind='user' AND trigger_kind='desktop'",
+                       (task_id,))
+            db.execute("""DELETE FROM task_origin WHERE kind='user' AND trigger_kind='desktop' AND task_id IN
                 (SELECT s.root_task FROM work_stage s JOIN attention_run r USING(attention_id)
-                WHERE r.task_id=?)""", (DESKTOP_USER, task_id))
+                WHERE r.task_id=?)""", (task_id,))
 
     def submit(self, request: str, *, command_id: str | None = None,
                authorized_tools: Iterable[str] = (), high_risk_authorized_tools: Iterable[str] = (),

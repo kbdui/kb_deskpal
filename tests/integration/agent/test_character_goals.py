@@ -318,12 +318,9 @@ def test_v13_upgrade_retains_user_data(tmp_path):
     from deskpal.workflow.store import WorkflowStore
 
     path = tmp_path / 'old.sqlite3'
-    with closing(WorkflowStore(path)) as old:
-        with old.transaction() as db:
-            db.execute('DROP TABLE character_goal_step')
-            db.execute('DROP TABLE character_goal')
-            db.execute("INSERT INTO proactive_meta VALUES('marker','old')")
-            db.execute('UPDATE schema_version SET version=13')
+    from tests.support.database import workflow_at
+    with workflow_at(path, 13) as db:
+        db.execute("INSERT INTO proactive_meta VALUES('marker','old')")
     with closing(WorkflowStore(path)) as upgraded:
         with upgraded.read_connection() as db:
             assert db.execute("SELECT value FROM proactive_meta WHERE key='marker'").fetchone()[0] == 'old'

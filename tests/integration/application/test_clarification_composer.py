@@ -112,32 +112,28 @@ def test_restart_retains_question_and_answer_resumes_original_task(app_model, tm
 def test_schema_eight_upgrade_keeps_original_timeline_and_backup(tmp_path):
     import sqlite3
     from deskpal.workflow.store import WorkflowStore
-    from deskpal.workflow.tasks import PersistentTaskManager
+    from deskpal.workflow.migrations import SCHEMA_VERSION
     from deskpal.conversation.repository import ConversationRepository
+    from tests.support.database import workflow_at
+
     path = tmp_path / 'workflow.sqlite3'
-    store = WorkflowStore(path)
-    repository = ConversationRepository(store)
-    conversation = repository.ensure_default()
-    task = PersistentTaskManager(store).submit('升级前原文', command_id='original')
-    repository.bind(task.id, conversation['id'], conversation['context_epoch'], command_id='original')
-    # 撤下后续版本新增的结构，构造结构完整的版本8。
-    with store.transaction() as db:
-        db.execute('DROP TABLE chat_upload')
-        db.execute('DROP TABLE conversation_exchange')
-        db.execute('ALTER TABLE attention DROP COLUMN repeat_hours')
-        db.execute('UPDATE schema_version SET version=8')
-    store.close()
+    with workflow_at(path, 8) as db:
+        identity = db.execute('SELECT id FROM conversation').fetchone()[0]
+        db.execute("INSERT INTO task(id,request,status,created_at,updated_at) VALUES('t','升级前原文','Completed','a','b')")
+        db.execute("""INSERT INTO conversation_item(id,conversation_id,sequence,kind,task_id,body,created_at)
+                      VALUES('t:user_message',?,1,'user_message','t','升级前原文','a')""", (identity,))
+        db.execute('UPDATE conversation SET next_sequence=2')
     reopened = WorkflowStore(path)
     try:
-        assert any(item['body'] == '升级前原文' for item in ConversationRepository(reopened).timeline(conversation['id'])['items'])
+        assert any(item['body'] == '升级前原文' for item in ConversationRepository(reopened).timeline(identity)['items'])
         with reopened.read_connection() as db:
-            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == 12
+            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == SCHEMA_VERSION
     finally:
         reopened.close()
     from deskpal.maintenance.archives import _schema
     db = sqlite3.connect(path)
     try:
-        assert _schema(db, 'workflow.sqlite3') == 12
+        assert _schema(db, 'workflow.sqlite3') == SCHEMA_VERSION
     finally:
         db.close()
     backups = list(tmp_path.glob('workflow.sqlite3.schema-8-*.backup'))

@@ -21,13 +21,13 @@ import zipfile
 import zlib
 
 from deskpal.application.instance import InstanceLock, InstanceLockError
+from deskpal.database_versions import DATABASES, PLUGIN_DATABASES, SCHEDULING_TABLES, USER_VERSIONS
+from deskpal.workflow.migrations import SUPPORTED_VERSIONS, validate_schema
 from deskpal.assets.models import AssetError
 from deskpal.assets.service import MAX_ASSETS, MAX_FILE_BYTES, MAX_EDGE, recover_imports, valid_asset_id
 from .errors import MaintenanceError
 
 
-DATABASES = ("workflow.sqlite3", "memory.sqlite3", "scheduling.sqlite3", "companion.sqlite3")
-PLUGIN_DATABASES = ('plugin_qq.sqlite3',)
 MARKER = ".restore-in-progress.json"
 STAGE = ".restore-stage"
 MAX_DATABASE_BYTES = 512 * 1024 * 1024
@@ -38,13 +38,11 @@ SCOPE = "four_sqlite_stores_only"
 ASSET_SCOPE = "four_sqlite_stores_and_managed_assets"
 PLUGIN_SCOPE = 'sqlite_stores_managed_assets_and_plugin_data'
 EXCLUSIONS = ["workspace_files", "configuration", ".env", "credentials", "model_cache", "logs"]
-# Frozen, recognized on-disk versions. Reading these never performs a migration.
-VERSIONS = {DATABASES[0]: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, DATABASES[1]: {1, 2, 3, 4}, DATABASES[2]: {1}, DATABASES[3]: {1, 2, 3, 4}}
-VERSIONS[PLUGIN_DATABASES[0]] = {1, 2, 3}
+# 归档只读取版本。工作流升级和离线检查共同使用同一张迁移表。
+VERSIONS = {DATABASES[0]: SUPPORTED_VERSIONS, **USER_VERSIONS}
 _TABLES = {
-    DATABASES[0]: {"schema_version", "task", "submission", "immutableplan", "attempt", "audit_outbox", "deletionjob", "memory_block"},
     DATABASES[1]: {"memory_meta", "memory_sources", "memory_revisions", "memory_heads", "memory_tombstones"},
-    DATABASES[2]: {"calendar", "timers", "events", "scheduling_identity"},
+    DATABASES[2]: SCHEDULING_TABLES,
     DATABASES[3]: {"state", "persona_versions", "receipts", "budget"},
     PLUGIN_DATABASES[0]: {'qq_message', 'qq_work', 'qq_send_batch', 'qq_send_command', 'qq_summary', 'qq_learning'},
 }
@@ -149,16 +147,13 @@ def _reader(path: Path, *, snapshot: bool = False) -> Iterator[sqlite3.Connectio
 def _schema(connection: sqlite3.Connection, name: str) -> int:
     if connection.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
         raise MaintenanceError("archive_invalid")
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if name == DATABASES[0]:
-        if "schema_version" not in tables:
-            raise MaintenanceError("archive_schema_unsupported")
-        versions = connection.execute("SELECT version FROM schema_version LIMIT 2").fetchall()
-        if len(versions) != 1 or type(versions[0][0]) is not int:
-            raise MaintenanceError("archive_schema_unsupported")
-        version = versions[0][0]
-    else:
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        try:
+            return validate_schema(connection)
+        except (ValueError, sqlite3.Error):
+            raise MaintenanceError("archive_schema_unsupported") from None
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
     if version not in VERSIONS[name]:
         raise MaintenanceError("archive_schema_unsupported")
     required = _TABLES[name]
@@ -171,14 +166,6 @@ def _schema(connection: sqlite3.Connection, name: str) -> int:
         required = set(FIELDS)
     if not required <= tables:
         raise MaintenanceError("archive_schema_unsupported")
-    if name == DATABASES[0] and version >= 2 and not {"privacy_control", "context_snapshot", "task_call_attempt", "companion_effect_outbox"} <= tables:
-        raise MaintenanceError("archive_schema_unsupported")
-    if name == DATABASES[0] and version >= 3 and not {
-        "conversation", "conversation_item", "conversation_item_source", "conversation_receipt",
-        "conversation_turn", "conversation_cleanup", "asset", "appearance_profile",
-        "desktop_reminder_cursor", "desktop_reminder_inbox", "desktop_resource_link",
-    } <= tables:
-        raise MaintenanceError("archive_schema_unsupported")
     if name == DATABASES[3] and version == 2 and not {"interaction_settings", "command_receipts"} <= tables:
         raise MaintenanceError("archive_schema_unsupported")
     try:
@@ -188,33 +175,6 @@ def _schema(connection: sqlite3.Connection, name: str) -> int:
             if version >= 4:
                 from deskpal.memory.schema_v4 import validate as validate_memory_v4
                 validate_memory_v4(connection)
-        if name == DATABASES[0] and version >= 4:
-            from deskpal.workflow.schema_v4 import validate
-            validate(connection)
-            if version >= 5:
-                from deskpal.workflow.schema_v5 import validate as validate_p5
-                validate_p5(connection, attention_extensions=frozenset({'repeat_hours'}) if version >= 10 else frozenset())
-            if version >= 6:
-                from deskpal.workflow.schema_v6 import validate as validate_diagnostics
-                validate_diagnostics(connection)
-            if version >= 7:
-                from deskpal.workflow.schema_v7 import validate as validate_v7
-                validate_v7(connection)
-            if version >= 8:
-                from deskpal.workflow.schema_v8 import validate as validate_v8
-                validate_v8(connection)
-            if version >= 9:
-                from deskpal.workflow.schema_v9 import validate as validate_v9
-                validate_v9(connection)
-            if version >= 10:
-                from deskpal.workflow.schema_v10 import validate as validate_v10
-                validate_v10(connection)
-            if version >= 11:
-                from deskpal.workflow.schema_v11 import validate as validate_v11
-                validate_v11(connection)
-            if version >= 12:
-                from deskpal.workflow.schema_v12 import validate as validate_v12
-                validate_v12(connection)
         if name == DATABASES[3] and version == 4:
             from deskpal.companion.schema import validate as validate_character
             validate_character(connection)

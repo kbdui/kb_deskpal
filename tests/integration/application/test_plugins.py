@@ -1,7 +1,6 @@
 """Bundled plugin contracts across the real tool registry and selected profile."""
 
 from datetime import datetime, timedelta, timezone
-import sqlite3
 from time import monotonic, sleep
 
 import pytest
@@ -96,19 +95,14 @@ def test_plugin_state_is_scoped_and_events_roll_back_with_host_transaction(tmp_p
 
 def test_workflow_seven_upgrades_to_plugin_storage_without_losing_data(tmp_path):
     path = tmp_path / "workflow.sqlite3"
-    WorkflowStore(path).close()
-    with sqlite3.connect(path) as db:
-        db.execute("DROP TABLE chat_upload")
-        db.execute("DROP TABLE plugin_state")
-        db.execute("DROP TABLE plugin_event")
-        db.execute("DROP TABLE conversation_exchange")
-        db.execute("ALTER TABLE attention DROP COLUMN repeat_hours")
-        db.execute("UPDATE schema_version SET version=7")
+    from deskpal.workflow.migrations import SCHEMA_VERSION
+    from tests.support.database import workflow_at
+    with workflow_at(path, 7) as db:
         db.execute("UPDATE privacy_control SET epoch=7 WHERE id=1")
     store = WorkflowStore(path)
     try:
         with store.read_connection() as db:
-            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == 12
+            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
             assert db.execute("SELECT epoch FROM privacy_control").fetchone()[0] == 7
             assert db.execute("SELECT COUNT(*) FROM plugin_state").fetchone()[0] == 0
     finally:

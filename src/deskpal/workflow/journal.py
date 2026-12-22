@@ -27,16 +27,31 @@ class ExecutionJournal:
         self.store = store
         self.tasks = PersistentTaskManager(store)
 
-    def set_origin(self, task_id: str, kind: str, basis: str) -> None:
+    def set_origin(self, task_id: str, kind: str, basis: str, *, desktop: bool = False) -> None:
         if kind not in {"user", "proactive"} or len(basis.encode("utf-8")) > 8192:
             raise ValueError("Invalid task origin")
+        if desktop and kind != 'user':
+            raise ValueError("Only user submissions may originate on the desktop")
+        trigger = 'desktop' if desktop else 'ordinary'
+        if kind == 'proactive':
+            # 仅在登记时读取宿主生成的思考说明。说明不会授予桌面权限。
+            try:
+                source = json.loads(basis)
+            except (ValueError, RecursionError):
+                source = None
+            if isinstance(source, dict):
+                if source.get('opportunity') == 'free':
+                    trigger = 'free_reflection'
+                elif source.get('purpose') == 'reflection':
+                    trigger = 'reflection'
         with self.store.transaction() as conn:
-            prior = conn.execute("SELECT kind,basis FROM task_origin WHERE task_id=?", (task_id,)).fetchone()
+            prior = conn.execute("SELECT kind,basis,trigger_kind FROM task_origin WHERE task_id=?", (task_id,)).fetchone()
             if prior:
-                if (prior["kind"], prior["basis"]) != (kind, basis):
+                if (prior["kind"], prior["basis"], prior["trigger_kind"]) != (kind, basis, trigger):
                     raise WorkflowBlocked("Task origin cannot change")
                 return
-            conn.execute("INSERT INTO task_origin VALUES(?,?,?)", (task_id, kind, basis))
+            conn.execute("INSERT INTO task_origin(task_id,kind,basis,trigger_kind) VALUES(?,?,?,?)",
+                         (task_id, kind, basis, trigger))
 
     def execution(self, task_id: str) -> ExecutionContext:
         with self.store.read_connection() as conn:

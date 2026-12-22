@@ -10,6 +10,8 @@ from threading import RLock
 from typing import Any, Iterator
 from uuid import uuid4
 
+from deskpal.database_versions import QQ_VERSION
+
 
 SCHEMA = '''
 CREATE TABLE qq_message(sequence INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,thread TEXT NOT NULL,
@@ -98,7 +100,7 @@ TABLE_COLUMNS['qq_group_gate'] = ('account', 'thread', 'last_started', 'last_dir
 
 def validate(db: sqlite3.Connection) -> None:
     version = db.execute('PRAGMA user_version').fetchone()[0]
-    if version not in (1, 2, 3):
+    if version not in range(1, QQ_VERSION + 1):
         raise ValueError('不支持的 QQ 插件数据库版本')
     for table, expected in TABLE_COLUMNS.items():
         if version < 3:
@@ -142,17 +144,23 @@ class QqStore:
 
     def _initialize(self) -> None:
         self.db.execute('PRAGMA foreign_keys=ON')
-        self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA busy_timeout=3000')
-        if self.db.execute('PRAGMA user_version').fetchone()[0] == 0:
-            self.db.executescript('BEGIN IMMEDIATE;\n' + SCHEMA + '\nCOMMIT;')
-        validate(self.db)
-        if self.db.execute('PRAGMA user_version').fetchone()[0] == 1:
-            self.db.executescript('BEGIN IMMEDIATE;\n' + SOCIAL_SCHEMA + '\nCOMMIT;')
+        version = self.db.execute('PRAGMA user_version').fetchone()[0]
+        if version:
             validate(self.db)
-        if self.db.execute('PRAGMA user_version').fetchone()[0] == 2:
-            self.db.executescript('BEGIN IMMEDIATE;\n' + THROTTLE_SCHEMA + '\nCOMMIT;')
-            validate(self.db)
+        elif self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone():
+            raise ValueError('无法识别未标注版本的 QQ 数据库')
+        self.db.execute('PRAGMA journal_mode=WAL')
+        steps = (SCHEMA, SOCIAL_SCHEMA, THROTTLE_SCHEMA)
+        if len(steps) != QQ_VERSION:
+            raise ValueError('QQ 数据库迁移步骤不完整')
+        if version < QQ_VERSION:
+            # executescript 会先提交已有事务。只执行一次，在校验成功后再整体提交。
+            with self.db:
+                self.db.executescript('BEGIN IMMEDIATE;\n' + '\n'.join(steps[version:]))
+                validate(self.db)
+                if self.db.execute('PRAGMA user_version').fetchone()[0] != QQ_VERSION:
+                    raise ValueError('QQ 数据库版本未正确更新')
         with self.transaction() as db:
             # 请求发出后崩溃，不能猜失败并重发。
             db.execute("UPDATE qq_send_command SET state='unknown',error='上次发送中断，结果需核对' WHERE state='sending'")

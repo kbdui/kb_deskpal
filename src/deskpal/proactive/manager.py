@@ -35,22 +35,6 @@ class ProposalManager:
         self.store, self.goals, self.tasks, self.scheduling = store, goals, tasks, scheduling
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._refresh_position = 0
-        with store.transaction() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS proposals (
-                id TEXT PRIMARY KEY, business_key TEXT NOT NULL UNIQUE, goal_id TEXT NOT NULL,
-                accepted_task_id TEXT UNIQUE, payload TEXT NOT NULL, created_at TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'Pending', expires_at TEXT NOT NULL DEFAULT '')""")
-            columns = {row[1] for row in db.execute("PRAGMA table_info(proposals)")}
-            if "status" not in columns:
-                db.execute("ALTER TABLE proposals ADD COLUMN status TEXT NOT NULL DEFAULT 'Pending'")
-                db.execute("ALTER TABLE proposals ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")
-                db.execute("UPDATE proposals SET status=json_extract(payload,'$.status'),expires_at=json_extract(payload,'$.expires_at')")
-            db.execute("CREATE INDEX IF NOT EXISTS proposal_order ON proposals(created_at,id)")
-            db.execute("CREATE INDEX IF NOT EXISTS proposal_status_order ON proposals(status,created_at,id)")
-            db.execute("CREATE INDEX IF NOT EXISTS proposal_expiry ON proposals(status,expires_at)")
-            db.execute("""CREATE TABLE IF NOT EXISTS proposal_commands (
-                command_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
-                proposal_id TEXT NOT NULL, task_id TEXT, result TEXT NOT NULL)""")
 
     def _now(self) -> datetime:
         # stamp performs awareness validation before comparisons as well.

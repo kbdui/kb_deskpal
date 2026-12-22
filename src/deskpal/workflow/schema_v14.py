@@ -41,3 +41,8 @@ def validate(db: sqlite3.Connection) -> None:
     }.items():
         if [r[1] for r in db.execute('PRAGMA table_info(' + table + ')')] != fields.split():
             raise ValueError('Invalid workflow schema 14: ' + table)
+    # 两条唯一约束保护仍在进行的角色目标，缺失时不能继续写入。
+    indexes = {row[1]: (row[2], row[4]) for row in db.execute("PRAGMA index_list(character_goal)")}
+    for name, column in (('character_open_title', 'title'), ('character_open_topic', 'topic_id')):
+        if indexes.get(name) != (1, 1) or [r[2] for r in db.execute(f"PRAGMA index_info({name})")] != [column]:
+            raise ValueError('Invalid character goal index: ' + name)

@@ -10,7 +10,7 @@ from deskpal.maintenance import archives
 from deskpal.memory.repository import SQLiteMemoryRepository
 from deskpal.scheduling import SchedulingService
 from deskpal.workflow import WorkflowStore
-from deskpal.workflow.migrations import migrate_schema_1, migrate_schema_2
+from deskpal.workflow.migrations import SCHEMA_VERSION, migrate_schema_1, migrate_schema_2
 from deskpal.workflow.schema_v4 import FIELDS
 from deskpal.workflow.store import _SCHEMA
 
@@ -80,9 +80,10 @@ def test_workflow_upgrade_preserves_bytes_links_and_pending_work(tmp_path):
     store = WorkflowStore(path)
     try:
         with store.read_connection() as db:
-            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == 8
+            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == SCHEMA_VERSION
             for name, rows in before.items():
-                assert [tuple(row) for row in db.execute(f'SELECT * FROM {name}')] == rows
+                columns = ','.join(FIELDS[name])
+                assert [tuple(row) for row in db.execute(f'SELECT {columns} FROM {name}')] == rows
             assert tuple(db.execute('SELECT hash,canonical_json FROM immutableplan').fetchone()) == ('a' * 64, '{ "steps" : [] }')
             assert db.execute('SELECT status FROM task').fetchone()[0] == 'Waiting'
             assert db.execute('SELECT COUNT(*) FROM attempt').fetchone()[0] == 0
@@ -149,7 +150,7 @@ def test_workflow_enforces_task_parent_and_valid_origin(tmp_path):
     store = WorkflowStore(path)
     try:
         with pytest.raises(sqlite3.IntegrityError), store.transaction() as db:
-            db.execute("INSERT INTO task_origin VALUES('missing','user','reason')")
+            db.execute("INSERT INTO task_origin(task_id,kind,basis) VALUES('missing','user','reason')")
         with pytest.raises(sqlite3.IntegrityError), store.transaction() as db:
             db.execute("UPDATE task_origin SET kind='model-granted-permission'")
         with store.read_connection() as db:
@@ -276,7 +277,8 @@ def test_old_archive_inspection_is_readonly_and_restored_stores_upgrade(tmp_path
         assert role._repository.load() == expected_role
         with workflow.read_connection() as db:
             for name, rows in expected_workflow.items():
-                assert [tuple(row) for row in db.execute(f'SELECT * FROM {name}')] == rows
+                columns = ','.join(FIELDS[name])
+                assert [tuple(row) for row in db.execute(f'SELECT {columns} FROM {name}')] == rows
     finally:
         role.close()
         workflow.close()
@@ -308,7 +310,7 @@ def test_schema_six_migrates_existing_summary_sources_and_keeps_summary(tmp_path
     store = WorkflowStore(path)
     try:
         with store.read_connection() as db:
-            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == 8
+            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == SCHEMA_VERSION
             saved = db.execute('SELECT revision,content,refs,use_policy FROM conversation_context_summary').fetchone()
             assert tuple(saved) == (4, summary, '[]', 'local_only')
             source = db.execute('SELECT * FROM conversation_summary_source').fetchone()

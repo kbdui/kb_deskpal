@@ -20,6 +20,7 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from deskpal.database_versions import SCHEDULING_TABLES, SCHEDULING_VERSION
 from deskpal.execution_log import ExecutionLog, NullExecutionLog
 
 from .models import (CalendarEntry, ScheduleEvent, TimerEntry, ScheduleStoreIdentity,
@@ -125,9 +126,18 @@ class SchedulingService:
 
     def _initialize(self) -> None:
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, SCHEDULING_VERSION):
                 raise RuntimeError("Unsupported scheduling database schema version")
+            tables = {row[0] for row in self._db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+            )}
+            # V0.3 的日程库允许缺少后来追加的身份表，原有日程与计时表必须齐全。
+            if version and not SCHEDULING_TABLES.difference({'scheduling_identity'}) <= tables:
+                raise RuntimeError("Incomplete scheduling database")
+            if not version and tables:
+                raise RuntimeError("Unrecognized unversioned scheduling database")
             self._db.execute("""CREATE TABLE IF NOT EXISTS calendar (
                 id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, start_at TEXT NOT NULL,
                 timezone TEXT NOT NULL, end_at TEXT, reminder_at TEXT,
@@ -148,7 +158,8 @@ class SchedulingService:
             self._db.execute("CREATE TABLE IF NOT EXISTS scheduling_identity (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             for key in ("store_id", "generation"):
                 self._db.execute("INSERT OR IGNORE INTO scheduling_identity VALUES (?,?)", (key, str(uuid4())))
-            self._db.execute("PRAGMA user_version = 1")
+            if not version:
+                self._db.execute(f"PRAGMA user_version = {SCHEDULING_VERSION}")
 
     @property
     def store_identity(self) -> ScheduleStoreIdentity:

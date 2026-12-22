@@ -14,6 +14,8 @@ from types import TracebackType
 from typing import Iterator, cast
 from uuid import uuid4
 
+from deskpal.database_versions import MEMORY_VERSION as _VERSION
+
 from .contracts import (
     ClaimType, Clock, DeletionReceipt, EmbeddingManifest, MemoryDraft, MemoryError,
     MemoryItem, MemoryNotFound, MemoryPage, MemorySource, MemoryStatus, RevisionConflict,
@@ -22,7 +24,6 @@ from .contracts import (
 from .models import MemoryKind
 
 
-_VERSION = 4
 _ORIGINS = frozenset(("user_message", "user_confirmation", "tool_result", "imported_document",
                       "assistant_output", "character_reflection", "plugin_experience", "legacy"))
 
@@ -252,11 +253,13 @@ class SQLiteMemoryRepository:
         self._db.execute("PRAGMA foreign_keys = ON")
         try:
             version = int(self._db.execute("PRAGMA user_version").fetchone()[0])
-            if version not in (0, 1, 2, 3, _VERSION):
+            if version not in range(_VERSION + 1):
                 raise MemoryError("Unsupported memory database schema version")
             tables = {str(row[0]) for row in self._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if version == 0 and "memories" in tables:
                 raise MemoryError("Unversioned legacy memory database requires explicit recovery")
+            if version == 0 and any(not name.startswith('sqlite_') for name in tables):
+                raise MemoryError("Unrecognized unversioned memory database")
             if version == 1 and path != ":memory:":
                 self._backup_v1(Path(path))
             with self._transaction():
@@ -271,7 +274,8 @@ class SQLiteMemoryRepository:
                 if version < 4:
                     migrate_v4(self._db)
                 validate_v4(self._db)
-                self._db.execute(f"PRAGMA user_version = {_VERSION}")
+                if version != _VERSION:
+                    self._db.execute(f"PRAGMA user_version = {_VERSION}")
         except BaseException:
             self._db.close()
             self._closed = True

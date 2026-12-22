@@ -12,6 +12,7 @@ from deskpal.agent.core import AgentCore
 from deskpal.agent.ports import CompanionPort
 from deskpal.companion import CompanionRuntime
 from deskpal.config import AppConfig, ConfigError, load_config
+from deskpal.database_versions import check_profile_versions
 from deskpal.execution_log import ExecutionLog, JsonlExecutionLog
 from deskpal.llm.ports import LLMProvider
 from deskpal.llm.providers import OfflineLLMProvider, OpenAILLMProvider, UnavailableLLMProvider
@@ -182,6 +183,7 @@ def create_application(config: AppConfig | None = None, *, planner: Planner | No
             instance_data_dir = instance.data_dir
         from deskpal.maintenance.archives import assert_restore_ready
         assert_restore_ready(instance_data_dir)
+        check_profile_versions(instance_data_dir)
         companion: CompanionPort | None = None
         companion_unavailable = False
         # A damaged profile must fail opening as a whole. Do not silently run

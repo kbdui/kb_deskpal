@@ -65,20 +65,6 @@ class LocalRuleEngine:
         self._deadline_heap: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         if not 1 <= config.event_batch_size <= 100 or not 1 <= config.max_proposals_per_poll <= 10:
             raise ValueError("event batches must be 1..100 and proposal budgets 1..10")
-        with store.transaction() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS proactive_cursor (
-                stream TEXT PRIMARY KEY, store_id TEXT NOT NULL, generation TEXT NOT NULL,
-                received_id INTEGER NOT NULL, anchor TEXT NOT NULL, status TEXT NOT NULL,
-                error TEXT NOT NULL DEFAULT '')""")
-            db.execute("""CREATE TABLE IF NOT EXISTS proactive_inbox (
-                sequence INTEGER PRIMARY KEY AUTOINCREMENT, delivery_key TEXT NOT NULL UNIQUE,
-                payload TEXT NOT NULL, scopes TEXT NOT NULL, scope_offset INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'Pending', outcomes TEXT NOT NULL DEFAULT '[]')""")
-            db.execute("CREATE INDEX IF NOT EXISTS proactive_pending ON proactive_inbox(status,sequence)")
-            db.execute("""CREATE TABLE IF NOT EXISTS proactive_review_budget (
-                stream TEXT PRIMARY KEY, end_id INTEGER NOT NULL, remaining INTEGER NOT NULL)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS proactive_review_commands (
-                command_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL)""")
 
     @staticmethod
     def _minute(value: str) -> int:

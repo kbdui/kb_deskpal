@@ -59,16 +59,10 @@ def test_sanitize_drops_text_and_invalid_metrics():
 
 
 def test_v5_upgrade_is_additive_and_reopen_preserves_diagnostics(tmp_path):
-    from deskpal.workflow.store import _SCHEMA, migrate_schema_1, migrate_schema_2, migrate_schema_3, migrate_schema_4
     from deskpal.workflow.migrations import SCHEMA_VERSION
-    path=tmp_path/'workflow.sqlite3'
-    # 构造真实 v5，不能把含后续表的当前库只改版本号伪装成旧库。
-    with sqlite3.connect(path) as db:
-        db.execute('PRAGMA foreign_keys=ON')
-        for statement in _SCHEMA:
-            db.execute(statement)
-        for migrate in (migrate_schema_1, migrate_schema_2, migrate_schema_3, migrate_schema_4):
-            migrate(db)
+    from tests.support.database import workflow_at
+    path = tmp_path / 'workflow.sqlite3'
+    with workflow_at(path, 5) as db:
         assert db.execute('SELECT version FROM schema_version').fetchone()[0] == 5
     upgraded=WorkflowStore(path)
     with upgraded.read_connection() as db:

@@ -191,3 +191,17 @@ def test_event_signature_accepts_only_exact_raw_body_hmac():
     assert verify_event_signature(secret, body, signature)
     assert not verify_event_signature(secret, body + b" ", signature)
     assert not verify_event_signature(secret, body, "sha1=" + "0" * 40)
+
+
+def test_failed_qq_upgrade_preserves_original_version(tmp_path, monkeypatch):
+    from deskpal.plugins.qq import store
+
+    path = tmp_path / "plugin_qq.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(SCHEMA)
+    monkeypatch.setattr(store, "THROTTLE_SCHEMA", store.THROTTLE_SCHEMA + "\nSELECT * FROM missing_test_table;")
+    with pytest.raises(sqlite3.OperationalError, match="missing_test_table"):
+        QqStore(path)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert 'reply_to' not in {row[1] for row in db.execute("PRAGMA table_info(qq_message)")}

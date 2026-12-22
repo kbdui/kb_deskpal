@@ -46,8 +46,10 @@ def migrate_schema_3(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE schema_version SET version=4")
 
 
-def validate(conn: sqlite3.Connection) -> None:
+def validate(conn: sqlite3.Connection, *, origin_extensions: tuple[str, ...] = ()) -> None:
     for name, fields in FIELDS.items():
+        if name == 'task_origin':
+            fields += origin_extensions
         if tuple(row[1] for row in conn.execute(f"PRAGMA table_info({name})")) != fields:
             raise ValueError("Incomplete workflow schema 4")
         if conn.execute(f"PRAGMA foreign_key_check({name})").fetchone() is not None:

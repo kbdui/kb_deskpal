@@ -64,16 +64,6 @@ class GoalManager:
     def __init__(self, store: WorkflowStore, *, clock: Callable[[], datetime] | None = None) -> None:
         self.store = store
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        with store.transaction() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS goal_objects (
-                kind TEXT NOT NULL, id TEXT PRIMARY KEY, goal_id TEXT NOT NULL,
-                payload TEXT NOT NULL, created_at TEXT NOT NULL)""")
-            db.execute("CREATE INDEX IF NOT EXISTS goal_scope ON goal_objects(kind,goal_id,created_at,id)")
-            db.execute("""CREATE TABLE IF NOT EXISTS goal_commands (
-                command_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
-                kind TEXT NOT NULL, result TEXT NOT NULL)""")
-            db.execute("CREATE TABLE IF NOT EXISTS goal_change_token (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value INTEGER NOT NULL)")
-            db.execute("INSERT OR IGNORE INTO goal_change_token VALUES (1,0)")
 
     @property
     def change_token(self) -> int:
