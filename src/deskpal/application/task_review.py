@@ -84,7 +84,7 @@ class TaskReviewService:
         if snapshot is not None:
             try:
                 ordinary, high = required_permissions(snapshot, len(attempts),
-                    preapproved=lambda name: app._workspace_preapproved(task_id, name))
+                    preapproved=lambda name: app.execution.workspace_preapproved(task_id, name))
             except WorkflowBlocked:
                 blocked = "持久计划缺少可信工具契约，请重新提出意图。"
             specs = {spec.name: spec for spec in snapshot.tool_specs}

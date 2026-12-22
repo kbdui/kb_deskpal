@@ -1,28 +1,10 @@
 """可信渠道上下文与执行策略；插件不能通过模型参数切换身份、工具或记忆库。"""
-from dataclasses import asdict, dataclass
-from hashlib import sha256
-import json
 from typing import Any
 
 from deskpal.workflow.models import WorkflowBlocked
-from deskpal.workflow.store import canonical
-
-
-class ChannelDenied(ValueError):
-    """渠道越界：返回未执行结果，不转入桌面审批。"""
-
-
-@dataclass(frozen=True)
-class TaskExecutionContext:
-    plugin_id: str
-    channel: str
-    account_id: str
-    principal_id: str
-    conversation_id: str
-    conversation_kind: str
-    work_id: str = ''
-    trigger: str = 'message'
-    delivery: str = 'tools'
+from deskpal.workflow.execution import (
+    ActionDenied as ChannelDenied, ChannelContext as TaskExecutionContext, read_channel,
+)
 
 
 class ToolPolicy:
@@ -30,12 +12,12 @@ class ToolPolicy:
         self.host = host
 
     def check(self, task_id: str, call: Any) -> bool | None:
-        context = self.host.context(task_id)
+        return self.check_context(self.host.context(task_id), call)
+
+    def check_context(self, context: TaskExecutionContext | None, call: Any) -> bool | None:
         if context is None:
             if call.name in self.host.channel_tools():
                 raise ChannelDenied('这项能力仅供对应插件的已授权渠道使用，未执行。')
-            from deskpal.proactive.pursuits import check_action
-            check_action(self.host.app, task_id, call)
             return None  # 原本机授权机制。
         runtime = self.host.runtime(context)
         if not runtime.allowed(context, call):
@@ -65,7 +47,7 @@ class ChannelHost:
     def role_context(self, context: TaskExecutionContext, task_id: str) -> dict[str, Any]:
         """共享同一角色的人格与情绪；本机用户理解保留归属，不冒充 QQ 联系人。"""
         return dict(self.app.core.companion_runtime.context(
-            'plugin:' + context.plugin_id + ':' + context.account_id + ':' + context.conversation_id,
+            context.session_id,
             0, task_id, allow_restricted=self.app._interaction.allow_restricted))
 
     def receive_experiences(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -74,10 +56,7 @@ class ChannelHost:
 
     def context(self, task_id: str) -> TaskExecutionContext | None:
         with self.app.store.read_connection() as db:
-            row = db.execute("SELECT items,digest FROM context_snapshot WHERE task_id=? AND purpose='plugin_execution'", (task_id,)).fetchone()
-        if row and sha256(row[0].encode()).hexdigest() != row[1]:
-            raise WorkflowBlocked('渠道任务上下文校验失败')
-        return TaskExecutionContext(**json.loads(row[0])) if row else None
+            return read_channel(db, task_id)
 
     def runtime(self, context: TaskExecutionContext) -> Any:
         if context.plugin_id not in self.runtimes:
@@ -86,16 +65,7 @@ class ChannelHost:
 
     def submit(self, context: TaskExecutionContext, request: str, command_id: str) -> Any:
         self.runtime(context).check_context(context)
-        body = canonical(asdict(context))
-        def register(task: Any) -> None:
-            with self.app.store.transaction() as db:
-                old = db.execute("SELECT items FROM context_snapshot WHERE task_id=? AND purpose='plugin_execution'", (task.id,)).fetchone()
-                if old and old[0] != body:
-                    raise WorkflowBlocked('渠道任务编号已用于其他上下文')
-                db.execute("INSERT OR IGNORE INTO context_snapshot VALUES(?,?,?,?)",
-                           (task.id, 'plugin_execution', sha256(body.encode()).hexdigest(), body))
-        return self.app._dispatcher.submit(request, command_id=command_id, authorized_tools=frozenset(),
-            high_risk_authorized_tools=frozenset(), register=register)
+        return self.app.submissions.submit_channel(context, request, command_id)
 
 
 class ChannelInteraction:

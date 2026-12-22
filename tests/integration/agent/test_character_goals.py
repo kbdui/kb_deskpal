@@ -122,6 +122,12 @@ def test_restart_muted_checkpoint_and_self_evaluation(host):
         results = scheduled(app, clock, 3601)
         assert len(results) == 4 and all(r.success for r in results), results
         assert model.feedback[-1]['character_goal']['status'] == 'completed'
+        with app.store.read_connection() as db:
+            followup = db.execute("SELECT task_id FROM attention_run WHERE attention_id=?",
+                                  (stage.output['id'],)).fetchone()
+        context = app.execution.resolve(followup[0])
+        assert context.goal_id == identity and context.goal_revision == 1
+        assert context.stage == 1 and context.work_origin == 'character'
         (memory,) = app.memory.list_items()
         assert (
             memory.source.origin == 'character_reflection' and memory.draft.subject == memory.source.speaker_id

@@ -308,45 +308,33 @@ def directory(identity):
     return '角色创作/' + identity[:12] + '/'
 
 
-def check_action(app, task_id, call):
-    """与普通文件工具共用沙箱、授权和发布前复核。只进一步收窄目标任务可修改的位置。"""
-    from deskpal.agent.capabilities import WORKSPACE_EDITS, BACKGROUND_TOOLS
-    from deskpal.plugins.execution import ChannelDenied
+def check_action(db, context, call, *, auto_edit: bool, enabled: bool, active_workspace: str) -> None:
+    """是否属于自主目标由宿主还原。每次写入仍复核当前版本、执行状态和目录。"""
+    from deskpal.agent.capabilities import WORKSPACE_EDITS, GOAL_TOOLS
+    from deskpal.workflow.execution import ActionDenied
 
-    with app.store.read_connection() as db:
-        goal = current(db, task_id)
-        if not goal:
-            if (
-                call.name in WORKSPACE_EDITS
-                and db.execute(
-                    """SELECT 1 FROM task_origin
-                    WHERE task_id=? AND kind='proactive' AND json_valid(basis)
-                    AND json_extract(basis,'$.opportunity')='free'""",
-                    (task_id,),
-                ).fetchone()
-            ):
-                raise ChannelDenied('自由思考时请先建立自主目标，到期后在该目标的创作目录行动。')
-            return
-        if call.name in ('attention_schedule', 'attention_update', 'attention_end'):
-            raise ChannelDenied('自主目标通过目标工具安排下一步，不另建跟进。')
-        if call.name in BACKGROUND_TOOLS:
-            if call.name == 'topic_save' and call.arguments.get('due_at'):
-                raise ChannelDenied('自主目标中只保存兴趣，不另行排期。')
-            return
-        if call.name not in WORKSPACE_EDITS or not app.workspace_edit_settings()['auto_edit_enabled']:
-            raise ChannelDenied('自主工作没有该操作的自动权限，可以暂停目标。')
-        if (
-            goal['status'] != 'active'
-            or goal['revision'] != goal['scheduled_revision']
-            or goal['run_status'] != 'running'
-            or not app.config.proactive.enabled
-            or goal['workspace_key'] != workspace_key(app)
-        ):
-            raise ChannelDenied('自主目标已变化，本次未执行。')
-        fields = {'document_move': ('source', 'destination'), 'document_copy': ('destination',)}.get(
-            call.name, ('path',)
-        )
-        for key in fields:
-            value = call.arguments.get(key)
-            if not isinstance(value, str) or not value.replace('\\', '/').startswith(directory(goal['id'])):
-                raise ChannelDenied('自主创作只可修改 ' + directory(goal['id']) + ' 目录内的文件。')
+    if call.name in GOAL_TOOLS:
+        if call.name == 'topic_save' and call.arguments.get('due_at'):
+            raise ActionDenied('自主目标中只保存兴趣，不另行排期。')
+        return
+    if call.name in ('attention_schedule', 'attention_update', 'attention_end'):
+        raise ActionDenied('自主目标通过目标工具安排下一步，不另建跟进。')
+    if call.name not in WORKSPACE_EDITS or not auto_edit:
+        raise ActionDenied('自主工作没有该操作的自动权限，可以暂停目标。')
+    goal = current(db, context.task_id)
+    if (
+        not goal or goal['id'] != context.goal_id
+        or goal['status'] != 'active'
+        or goal['revision'] != context.goal_revision
+        or goal['run_status'] != 'running'
+        or not enabled or goal['workspace_key'] != active_workspace
+    ):
+        raise ActionDenied('自主目标已变化，本次未执行。')
+    fields = {'document_move': ('source', 'destination'), 'document_copy': ('destination',)}.get(
+        call.name, ('path',)
+    )
+    prefix = directory(context.goal_id)
+    for key in fields:
+        value = call.arguments.get(key)
+        if not isinstance(value, str) or not value.replace('\\', '/').startswith(prefix):
+            raise ActionDenied('自主创作只可修改 ' + prefix + ' 目录内的文件。')

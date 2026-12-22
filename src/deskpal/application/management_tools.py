@@ -22,7 +22,7 @@ class ManagementTool:
     def execute(self, arguments: Mapping[str, Any], context: ToolContext) -> ToolResult:
         app = self.app
         output: dict[str, Any]
-        origin = app.journal.origin(context.task_id)['kind']
+        origin = app.execution.resolve(context.task_id).origin
         if origin == 'proactive' and self.name not in BACKGROUND_TOOLS:
             raise WorkflowBlocked('Proactive work cannot impersonate explicit user management intent')
         command = 'tool:' + sha256(canonical([context.task_id, self.name, dict(arguments)]).encode()).hexdigest()

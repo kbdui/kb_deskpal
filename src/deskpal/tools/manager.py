@@ -70,13 +70,13 @@ class BuiltinToolManager:
         self._tools: dict[str, _Registered] = {}
         self._plugins: dict[str, PluginManifest] = {}
         self._result_observer: Callable[[str, ToolResult], None] | None = None
-        self._channel_policy: Callable[[str, ToolCall], bool | None] | None = None
+        self._execution_policy: Callable[[str, ToolCall, ToolSpec], bool | None] | None = None
         self.workspace_preapproved: Callable[[str, str], bool] | None = None
 
-    def set_channel_policy(self, policy: Callable[[str, ToolCall], bool | None]) -> None:
-        if self._channel_policy is not None:
-            raise ValueError('Channel tool policy already attached')
-        self._channel_policy = policy
+    def set_execution_policy(self, policy: Callable[[str, ToolCall, ToolSpec], bool | None]) -> None:
+        if self._execution_policy is not None:
+            raise ValueError('Execution policy already attached')
+        self._execution_policy = policy
 
     def set_result_observer(self, observer: Callable[[str, ToolResult], None]) -> None:
         """Application-owned projection hook; never authorizes or retries tools."""
@@ -172,7 +172,7 @@ class BuiltinToolManager:
         return entry
 
     def _permission(self, entry: _Registered, call: ToolCall, context: ToolContext) -> None:
-        if self._channel_policy is not None and self._channel_policy(context.task_id, call) is True:
+        if self._execution_policy is not None and self._execution_policy(context.task_id, call, entry.spec) is True:
             return  # 可信渠道已逐次核对当前预授权；不等待桌面审批。
         try:
             spec = _copy_spec(entry.spec)

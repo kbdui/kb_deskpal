@@ -2,7 +2,6 @@
 from datetime import timedelta
 from typing import Any
 
-from deskpal.agent.capabilities import DESKTOP_USER
 from deskpal.work import resources
 from . import pursuits
 from deskpal.workflow.models import WorkflowBlocked
@@ -23,9 +22,11 @@ def checkpoint(app: Any, task_id: str, progress: str, remaining: str, *,
         work = resources.current(db, app, task_id)
         if previous and not work:
             raise ValueError('旧版交接没有可核对的资料，请从原会话重新委托。')
-        source = app.journal.origin(root)
-        origin = (work['origin'] if work else 'desktop' if source == dict(kind='user', basis=DESKTOP_USER)
-                  else 'user' if source['kind'] == 'user' else 'character')
+        source = app.journal.execution(root)
+        if source.channel:
+            raise WorkflowBlocked('插件任务不能转交给本机后台续办。')
+        origin = (work['origin'] if work else 'desktop' if source.desktop
+                  else 'user' if source.origin == 'user' else 'character')
         desktop = origin == 'desktop'
         goal = pursuits.current(db, task_id)
         if goal:

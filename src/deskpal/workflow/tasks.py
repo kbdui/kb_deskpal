@@ -11,6 +11,7 @@ from uuid import uuid4
 from deskpal.tasks.manager import _TRANSITIONS, _copy_json
 from deskpal.tasks.models import Task, TaskStatus, utc_now
 
+from .execution import TaskOrigin, resolve_execution
 from .models import DependencyRef, QueueFull, WorkflowBlocked
 from .store import WorkflowStore, canonical
 
@@ -220,7 +221,8 @@ class PersistentTaskManager:
         with self.store.transaction() as conn:
             return tuple(task_from_row(row) for row in conn.execute("SELECT * FROM task ORDER BY created_at,id LIMIT ? OFFSET ?", (-1 if limit is None else limit, offset)))
 
-    def submit(self, request: str, *, command_id: str, dependencies: tuple[Any, ...] = (),
+    def submit(self, request: str, *, command_id: str, origin: TaskOrigin = "user",
+               dependencies: tuple[Any, ...] = (),
                use_policy: str = "cloud_allowed") -> Task:
         if not isinstance(command_id, str) or not command_id.strip():
             raise ValueError("Submission command_id must be non-empty")
@@ -233,6 +235,9 @@ class PersistentTaskManager:
             if previous:
                 if previous["payload_hash"] != payload_hash:
                     raise ValueError("Command ID already used with a different payload")
+                # 旧命令的摘要不含来源。仅在重试时还原身份，并在绑定新上下文之前拒绝串用。
+                if resolve_execution(conn, previous["task_id"]).origin != origin:
+                    raise WorkflowBlocked("重试不能改变任务来源。")
                 existing = self.get(previous["task_id"])
                 assert existing is not None
                 return existing

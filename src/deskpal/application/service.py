@@ -10,7 +10,6 @@ from threading import Event, Lock, RLock, Thread
 from time import monotonic
 from types import TracebackType
 from typing import Any
-from uuid import uuid4
 
 from deskpal.agent.core import AgentCore
 from deskpal.agent.models import AgentResult
@@ -21,6 +20,7 @@ from deskpal.conversation.runtime import ConversationRuntime
 from deskpal.conversation.repository import ConversationRepository
 from deskpal.execution_log import ExecutionLog
 from deskpal.goals import GoalManager
+from deskpal.memory.coordinator import MemoryCoordinator
 from deskpal.memory.contracts import DeletionReceipt, MemoryItem, MemoryRuntime, MemoryStatus
 from deskpal.plugins.manifest import AGENT, FILES, SCHEDULE
 from deskpal.plugins.runtime import PluginRuntime
@@ -29,7 +29,9 @@ from deskpal.plugins.schedule import record_schedule_occurrence, register_schedu
 from deskpal.proactive import LocalRuleEngine, ProposalManager
 from deskpal.proactive.policy import NotificationPolicy
 from deskpal.proactive.coordinator import ProactiveCoordinator
+from deskpal.work.resources import workspace_key
 from deskpal.workflow.control import TaskControl
+from deskpal.workflow.execution import DESKTOP_USER
 from deskpal.scheduling import SchedulingService
 from deskpal.tasks.models import Task, TaskStatus
 from deskpal.tools.manager import BuiltinToolManager
@@ -48,9 +50,9 @@ from .reminders import ReminderInbox, ReminderPump
 from .task_review import TaskReviewService, required_permissions
 from .tool_catalog import ToolCatalog, display_name
 from .learning import FeedbackLearning
-from deskpal.memory.coordinator import MemoryCoordinator
-
-from deskpal.agent.capabilities import DESKTOP_USER as _DESKTOP_USER, WORKSPACE_EDITS as _WORKSPACE_EDITS
+from .execution import ExecutionPolicy
+from .submissions import SubmissionService
+from .workspace_files import WorkspaceFiles
 
 
 class ApplicationService:
@@ -102,6 +104,8 @@ class ApplicationService:
         self._background = BackgroundWork(self)
         self._dispatcher = SubmissionDispatcher(core, tasks, journal,
             guard=self.execution_guard, on_idle=self._background.idle)
+        self.submissions = SubmissionService(config, self._dispatcher, journal, self._humanization,
+                                             self._conversation_repository)
         self._conversation_service = ConversationService(self._conversation_repository,
             self._conversations, tasks, self._privacy, self._dispatcher, core.revoke_pending,
             self._interaction.discard_tasks,
@@ -114,19 +118,12 @@ class ApplicationService:
             raise ValueError("Application requires the host tool registry")
         for tool in management_tools(self):
             self.tools.register_plugin_tool(AGENT, tool)
-        if self.tools.text_broker is not None:
-            from deskpal.tools.document_reader import DocumentContentSearch, DocumentReader
-            from deskpal.tools.report import ReportTool
-            from deskpal.tools.tables import TableTool
-            broker = self.tools.text_broker
-            reader = DocumentReader(broker, self._document_upload)
-            self.tools.register_plugin_tool(FILES, reader)
-            self.tools.register_plugin_tool(FILES, DocumentContentSearch(reader))
-            tables = TableTool(broker, self._table_upload, reader=reader)
-            self.tools.register_plugin_tool(FILES, tables)
-            self.tools.register_plugin_tool(FILES, ReportTool(tables, self.tools.check_permission))
-            self.tools.register_plugin_tool(FILES, TableTool(broker, self._table_upload, reader=reader,
-                                                             publish_check=self.tools.check_permission))
+        from deskpal.work.resources import upload_owner
+        self.workspace_files = WorkspaceFiles(
+            store, self._conversation_repository, lambda: core.workspace_dir,
+            lambda db, task_id, name: upload_owner(db, self, task_id, name),
+        )
+        self.workspace_files.register(self.tools)
         from deskpal.plugins import bundled
         bundled.declare(self.tools)
         self.plugins = PluginRuntime(store, self.tools.plugin_manifests())
@@ -145,10 +142,14 @@ class ApplicationService:
         self.channels = ChannelHost(self)
         self._extensions = bundled.install(self)
         self.qq = self._extensions['qq']  # 兼容现有插件设置接口。
-        self.tools.set_channel_policy(self.channels.policy.check)
-        self.tools.workspace_preapproved = self._workspace_preapproved
+        self.execution = ExecutionPolicy(
+            journal, self.channels, auto_edit=lambda: self.workspace_edit_settings()['auto_edit_enabled'],
+            proactive_enabled=lambda: self.config.proactive.enabled, workspace_key=lambda: workspace_key(self),
+        )
+        self.tools.set_execution_policy(self.execution.check)
+        self.tools.workspace_preapproved = self.execution.workspace_preapproved
         journal.add_validator(self.channels.validate_task)
-        core.attach_host(control=self.task_control, channels=self.channels,
+        core.attach_host(control=self.task_control, execution=self.execution,
                          can_publish=self.proactive.can_publish, publication=lambda: self.notification_policy.publication)
         core.attach_feedback(ChannelFeedback(self.channels, self.learning))
         core.attach_interaction(ChannelInteraction(self.channels, self._interaction))
@@ -395,27 +396,13 @@ class ApplicationService:
                                             expected_revision=expected_revision)
         return self.workspace_edit_settings()
 
-    def _workspace_preapproved(self, task_id: str, tool_name: str) -> bool:
-        if tool_name not in _WORKSPACE_EDITS or not self.workspace_edit_settings()["auto_edit_enabled"]:
-            return False
-        origin = self.journal.origin(task_id)
-        if origin["kind"] != "proactive":
-            return origin["kind"] == "user" and origin["basis"] == _DESKTOP_USER
-        # 后台调度不能使远程委托升级为桌面自动编辑。每个阶段重新查根任务来源。
-        with self.store.read_connection() as db:
-            work = db.execute("""SELECT w.origin,o.basis FROM attention_run r JOIN work_stage s USING(attention_id)
-                JOIN work_item w USING(root_task) LEFT JOIN task_origin o ON o.task_id=w.root_task
-                WHERE r.task_id=?""", (task_id,)).fetchone()
-            return (not work or work['origin'] == 'character'
-                    or (work['origin'] == 'desktop' and work['basis'] == _DESKTOP_USER))
-
     def revoke_desktop_workspace_edit(self, task_id: str) -> None:
         with self.store.transaction() as db:
             db.execute("DELETE FROM task_origin WHERE task_id=? AND kind='user' AND basis=?",
-                       (task_id, _DESKTOP_USER))
+                       (task_id, DESKTOP_USER))
             db.execute("""DELETE FROM task_origin WHERE kind='user' AND basis=? AND task_id IN
                 (SELECT s.root_task FROM work_stage s JOIN attention_run r USING(attention_id)
-                WHERE r.task_id=?)""", (_DESKTOP_USER, task_id))
+                WHERE r.task_id=?)""", (DESKTOP_USER, task_id))
 
     def submit(self, request: str, *, command_id: str | None = None,
                authorized_tools: Iterable[str] = (), high_risk_authorized_tools: Iterable[str] = (),
@@ -424,53 +411,12 @@ class ApplicationService:
                expected_conversation_epoch: int | None = None,
                expected_context_epoch: int | None = None, desktop_user: bool = False, uploads: tuple = ()) -> Task:
         self._ready()
-        if not self.config.llm.ready:
-            raise WorkflowBlocked("模型连接尚未配置，请在设置 → 模型连接中填写 DeepSeek API 密钥。")
-        resolved_policy = ("cloud_allowed" if self.config.llm.request_use_default else "local_only") if use_policy is None else use_policy
-        if expected_context_epoch is not None:
-            if expected_conversation_epoch is not None and expected_conversation_epoch != expected_context_epoch:
-                raise ValueError("Conflicting conversation context epochs")
-            expected_conversation_epoch = expected_context_epoch
-        if (conversation_id is None) != (expected_conversation_epoch is None):
-            raise ValueError("Conversation identity and expected epoch must be supplied together")
-
-        if uploads and (conversation_id is None or resolved_policy != "cloud_allowed" or not self.config.llm.supported):
-            from deskpal.conversation.uploads import UploadError
-            raise UploadError("附件需要可用的 DeepSeek 连接并允许云端处理。")
-        submission_command = str(uuid4()) if command_id is None else command_id
-
-        def register(task: Task) -> None:
-            with self.store.read_connection() as connection:
-                receipt = connection.execute("SELECT operation,result_identity FROM conversation_receipt WHERE command_id=?", (submission_command,)).fetchone()
-                if receipt is not None and (receipt["operation"] != "submit" or receipt["result_identity"] != task.id):
-                    raise ValueError("Command ID already belongs to another application operation")
-            if conversation_id is not None:
-                assert expected_conversation_epoch is not None
-                if desktop_user and self._humanization.turn(task.id) is None:
-                    self.journal.set_origin(task.id, "user", _DESKTOP_USER)
-                self._conversation_repository.bind(task.id, conversation_id,
-                    expected_conversation_epoch, command_id=submission_command)
-                from deskpal.conversation.uploads import bind
-                with self.store.transaction() as db:
-                    bind(db, task.id, task.id + ":user_message", uploads, replay=receipt is not None)
-                return
-            prior = self._humanization.turn(task.id)
-            identity = conversation_id or "single:" + task.id
-            epoch = expected_conversation_epoch if expected_conversation_epoch is not None else 0
-            if prior is not None:
-                if prior["conversation_id"] != identity or prior["epoch"] != epoch:
-                    raise ValueError("Command retry cannot change its conversation")
-                return
-            sequence = 1
-            self._humanization.bind_turn(task.id, identity, epoch, sequence)
-            for role in ("user", "assistant"):
-                self.store.set_dependency_version("dialogue_turn", task.id + ":" + role,
-                    sequence, use_policy=resolved_policy)
-
-        return self._dispatcher.submit(request, command_id=submission_command,
-            authorized_tools=AgentCore._authorization(authorized_tools),
-            high_risk_authorized_tools=AgentCore._authorization(high_risk_authorized_tools),
-            dependencies=dependencies, use_policy=resolved_policy, register=register)
+        return self.submissions.submit(
+            request, command_id=command_id, authorized_tools=authorized_tools,
+            high_risk_authorized_tools=high_risk_authorized_tools, dependencies=dependencies,
+            use_policy=use_policy, conversation_id=conversation_id, uploads=uploads, desktop_user=desktop_user,
+            expected_conversation_epoch=expected_conversation_epoch, expected_context_epoch=expected_context_epoch,
+        )
 
     def run(self, request: str, *, authorized_tools: Iterable[str] = (),
             high_risk_authorized_tools: Iterable[str] = ()) -> AgentResult:
@@ -586,66 +532,18 @@ class ApplicationService:
         return self._conversation_repository.task_location(id, task_id)
 
     def _table_upload(self, task_id: str, name: str) -> str:
-        return self._task_upload(task_id, name, binary=False)
+        return self.workspace_files.table_upload(task_id, name)
 
     def _document_upload(self, task_id: str, name: str) -> bytes:
-        return self._task_upload(task_id, name, binary=True)
-
-    def _task_upload(self, task_id: str, name: str, *, binary: bool):
-        from deskpal.sandbox.errors import IsolationError
-        from deskpal.work.resources import upload_owner
-        with self.store.read_connection() as db:
-            self.store.check_privacy(db, task_id)
-            try:
-                owner = upload_owner(db, self, task_id, name)
-            except ValueError as exc:
-                raise IsolationError(str(exc)) from exc
-            rows = db.execute("""SELECT CASE WHEN ? THEN u.content ELSE u.extracted END
-                FROM chat_upload u JOIN task t ON t.id=u.task_id
-                JOIN turn_ref r ON r.task_id=t.id JOIN conversation c ON c.id=r.conversation_id
-                WHERE u.task_id=? AND u.name=? AND u.mime='' AND t.scrubbed=0 AND c.deleted_at IS NULL
-                AND c.context_epoch=r.epoch AND t.use_policy='cloud_allowed' LIMIT 2""",
-                (binary, owner, name)).fetchall()
-        if len(rows) != 1:
-            raise IsolationError("本任务缺少可用的附件或存在同名附件，请核对文件名。")
-        return rows[0][0]
+        return self.workspace_files.document_upload(task_id, name)
 
     def workspace_chart_preview(self, conversation_id: str, item_id: str, attachment_id: str) -> dict[str, Any]:
-        import base64
-        from deskpal.sandbox.errors import PathViolation
-        from deskpal.sandbox.workspace import WorkspaceSandbox
-
         self._ready()
-        file, root = self._conversation_repository.workspace_attachment(conversation_id, item_id, attachment_id)
-        if not file.get("chart_sha256") or root != str(self.core.workspace_dir):
-            return {"unavailable": "图表不属于当前工作区。"}
-        try:
-            sandbox = WorkspaceSandbox(self.core.workspace_dir)
-            if sandbox.workspace_dir != self.core.workspace_dir:
-                raise PathViolation("Workspace changed")
-            data = sandbox.read_bytes(file["path"], broker_limit=1 << 20)
-        except (PathViolation, OSError, RuntimeError, ValueError):
-            return {"unavailable": "原图已移动、删除或无法读取。"}
-        if sha256(data).hexdigest() != file["chart_sha256"]:
-            return {"unavailable": "文件已变化，无法预览原图。"}
-        return {"png": base64.b64encode(data).decode("ascii")}
+        return self.workspace_files.workspace_chart_preview(conversation_id, item_id, attachment_id)
 
     def workspace_attachment_path(self, conversation_id: str, item_id: str, attachment_id: str) -> dict[str, Any]:
-        from deskpal.sandbox.errors import PathViolation
-        from deskpal.sandbox.workspace import WorkspaceSandbox
-
         self._ready()
-        attachment, recorded_workspace = self._conversation_repository.workspace_attachment(conversation_id, item_id, attachment_id)
-        if recorded_workspace != str(self.core.workspace_dir):
-            return {"unavailable": "这条附件属于其他工作区。"}
-        try:
-            sandbox = WorkspaceSandbox(self.core.workspace_dir)
-            if sandbox.workspace_dir != self.core.workspace_dir:
-                return {"unavailable": "工作区位置已经变化。"}
-            path = sandbox.resolve_path(attachment['path'])
-        except (PathViolation, OSError, RuntimeError, ValueError):
-            return {"unavailable": "文件已移动、删除或当前不可访问。"}
-        return {"local_path": str(path), "openable": attachment['openable']}
+        return self.workspace_files.workspace_attachment_path(conversation_id, item_id, attachment_id)
 
     def conversation_clear(self, id: str, expected_revision: int, command_id: str) -> dict[str, Any]:
         self._ready()
@@ -834,7 +732,7 @@ class ApplicationService:
             if authorization - ordinary_plan or high_risk - high_plan:
                 raise ValueError("Tool grants must match the exact persisted plan and permission levels")
             ordinary_required, high_required = required_permissions(snapshot, completed,
-                preapproved=lambda name: self._workspace_preapproved(task_id, name))
+                preapproved=lambda name: self.execution.workspace_preapproved(task_id, name))
             old_ordinary, old_high = self.core.pending_grants(task_id)
             if ordinary_required - (authorization | old_ordinary) or high_required - (high_risk | old_high):
                 raise WorkflowBlocked("Explicit grants for every required plan tool are required")
@@ -910,7 +808,7 @@ class ApplicationService:
                     if any(item.status not in {"Succeeded", "Failed"} for item in attempts):
                         raise WorkflowBlocked("存在结果不确定的操作，应先核实其实际结果。")
                     ordinary, high = required_permissions(snapshot, len(attempts),
-                        preapproved=lambda name: self._workspace_preapproved(task_id, name))
+                        preapproved=lambda name: self.execution.workspace_preapproved(task_id, name))
                     tools = sorted(ordinary | high)
                     if not tools:
                         raise WorkflowBlocked("当前没有等待授权的工具操作。")
@@ -949,19 +847,8 @@ class ApplicationService:
                          conversation: tuple[str, int] | None = None) -> Task:
         """P5 协调器的统一入口：仍由 Dispatcher / Core 工作，不伪造用户消息。"""
         self._ready()
-        if not goal.strip() or len(goal.encode("utf-8")) > 8192:
-            raise ValueError("Invalid proactive goal")
-        return self._dispatcher.submit(goal, command_id=command_id, authorized_tools=frozenset(),
-            high_risk_authorized_tools=frozenset(), use_policy=use_policy,
-            register=lambda task: self._register_proactive(task, basis, command_id, conversation))
-
-    def _register_proactive(self, task: Task, basis: str, command_id: str,
-                            conversation: tuple[str, int] | None) -> None:
-        self.journal.set_origin(task.id, "proactive", basis)
-        if conversation is None:
-            default = self._conversation_repository.ensure_default()
-            conversation = (default['id'], default['context_epoch'])
-        self._conversation_repository.bind(task.id, *conversation, command_id=command_id, proactive=True)
+        return self.submissions.submit_proactive(goal, basis, command_id, use_policy=use_policy,
+                                                 conversation=conversation)
 
     def pause_task(self, task_id: str, command_id: str) -> Task:
         self._ready()

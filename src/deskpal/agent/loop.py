@@ -10,17 +10,16 @@ from deskpal.sandbox.errors import PathViolation, PermissionDenied
 from deskpal.tasks.models import TaskStatus
 from deskpal.tools.models import PermissionLevel, ToolContext, ToolResult
 from deskpal.workflow.models import WorkflowBlocked
-from deskpal.plugins.execution import ChannelDenied
+from deskpal.workflow.execution import ActionDenied, ExecutionContext
 
 from .capabilities import READ_ONLY_TOOLS
 
 
 def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: Any,
                    memories: Any, authorization: frozenset[str], high_risk: frozenset[str],
-                   results: list[ToolResult], warnings: list[str], *, resuming: bool = False) -> Plan | AgentResult:
+                   results: list[ToolResult], warnings: list[str], *, execution: ExecutionContext, resuming: bool = False) -> Plan | AgentResult:
     journal = core._journal
-    channel = core._channels.context(task_id) if core._channels else None
-    read_only = READ_ONLY_TOOLS | (getattr(core._channels.runtime(channel), 'read_only_tools', frozenset()) if channel else frozenset())
+    read_only = core._execution.read_only(execution) if core._execution else READ_ONLY_TOOLS
     attempts = journal.attempts(task_id) if journal else ()
     if any(item.status not in {"Succeeded", "Failed"} for item in attempts):
         raise WorkflowBlocked("Unresolved operation cannot be replayed")
@@ -28,7 +27,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
     completed = len(attempts)
     all_calls = list(plan.steps)
     seen = {(call.name, _canonical(call.arguments)) for call in all_calls[:completed]}
-    if journal and not channel and journal.origin(task_id)['kind'] == 'proactive':
+    if journal and execution.origin == 'proactive':
         seen.update((call.name, _canonical(call.arguments)) for call in journal.previous_effects(task_id)
                     if call.name not in read_only)
     started = monotonic()
@@ -60,16 +59,8 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
         group_seen: set[tuple[str, str]] = set()
         high: list[str] = []
         details: list[AuthorizationRequest] = []
-        channel_denials: dict[str, str] = {}
+        denials: dict[str, str] = {}
         for call in group:
-            if core._channels:
-                try:
-                    core._channels.policy.check(task_id, call)
-                except ChannelDenied as error:
-                    channel_denials[call.call_id] = str(error)
-                    continue
-            if journal and journal.origin(task_id)['kind'] == 'proactive' and call.name not in {spec.name for spec in core._planning_tools(task_id)}:
-                raise WorkflowBlocked('主动任务不能代替用户发起这项内部管理操作。')
             core._boundary(task_id)
             fingerprint = (call.name, _canonical(call.arguments))
             if call.name not in read_only and (fingerprint in seen or fingerprint in group_seen):
@@ -78,6 +69,8 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
             group_seen.add(fingerprint)
             try:
                 core.tools.check_permission(call, context)
+            except ActionDenied as error:
+                denials[call.call_id] = str(error)
             except PermissionDenied:
                 level = specs[call.name].permission_level
                 if call.name not in required:
@@ -102,14 +95,12 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
         if current.status != TaskStatus.RUNNING:
             core._transition(task_id, TaskStatus.RUNNING)
         for call in group:
-            if journal and journal.origin(task_id)['kind'] == 'proactive' and call.name not in {spec.name for spec in core._planning_tools(task_id)}:
-                raise WorkflowBlocked('主动任务不能代替用户发起这项内部管理操作。')
             core._boundary(task_id)
             attempt = journal.start_step(task_id, completed) if journal else None
             try:
-                raw = (ToolResult(False, error=channel_denials[call.call_id]) if call.call_id in channel_denials
+                raw = (ToolResult(False, error=denials[call.call_id]) if call.call_id in denials
                        else core.tools.execute(call, context))
-            except ChannelDenied as error:
+            except ActionDenied as error:
                 raw = ToolResult(False, error=str(error))  # 预检查后撤销权限也明确记为未执行。
             except PermissionDenied:
                 raw = ToolResult(False, error="执行前授权已变化，本次操作未执行。")
@@ -144,7 +135,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                     str(core.workspace_dir), core._task_dependencies.get(task_id, ()))
                 if control.checkpoint(task_id, "continue", monotonic() - started):
                     return AgentResult(task_id, TaskStatus.PAUSED, "任务已暂停，已完成操作保留。", tuple(results))
-        if (group and control and journal and not channel and journal.origin(task_id)['kind'] == 'proactive'
+        if (group and control and journal and execution.origin == 'proactive'
                 and control.yield_background(task_id, monotonic() - started)):
             return AgentResult(task_id, TaskStatus.CREATED, "已保存进度，等待继续。")
         additions = journal.consume_amendments(task_id, round_index) if journal else ()
@@ -157,7 +148,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
             "results": [_result(item) for item in results], "additional_requirements": additions,
             "authorization_rejections": list(rejections),
             "completed_operations": [{"tool_name": item.tool_name, "call_id": item.call_id}
-                                     for item in results if item.success and item.tool_name not in READ_ONLY_TOOLS]})
+                                     for item in results if item.success and item.tool_name not in read_only]})
         staged = any(item.success and item.tool_name == 'work_checkpoint' for item in results)
         remaining_rounds = MAX_TOOL_ROUNDS - round_index
         remaining_seconds = TOOL_LOOP_SECONDS - elapsed - (monotonic() - started)
@@ -183,7 +174,7 @@ def execute_rounds(core: Any, task_id: str, request: str, plan: Plan, prepared: 
                         {"round": round_index, "attempt": retry + 1, "observation_count": len(results)})
             try:
                 next_plan = core._plan_copy(contextual(request, memories=memories,
-                    tools=() if closing else core._planning_tools(task_id), references=references,
+                    tools=() if closing else core._planning_tools(execution), references=references,
                     llm=core._interaction.calls(task_id, "planning")))
                 break
             except _retry_errors() as error:

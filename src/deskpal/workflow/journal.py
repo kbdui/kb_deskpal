@@ -10,6 +10,7 @@ from deskpal.planner.models import Plan
 from deskpal.tasks.models import Task, TaskStatus, utc_now
 from deskpal.tools.models import PermissionLevel, ToolCall, ToolResult, ToolSpec
 
+from .execution import ExecutionContext, resolve_execution
 from .models import (DeletionJob, DependencyRef, PlanSnapshot, StepAttempt,
                      TaskCancellationRequested, WorkflowBlocked)
 from .store import WorkflowStore, canonical
@@ -37,15 +38,12 @@ class ExecutionJournal:
                 return
             conn.execute("INSERT INTO task_origin VALUES(?,?,?)", (task_id, kind, basis))
 
-    def origin(self, task_id: str) -> dict[str, Any]:
+    def execution(self, task_id: str) -> ExecutionContext:
         with self.store.read_connection() as conn:
-            channel = conn.execute("SELECT items FROM context_snapshot WHERE task_id=? AND purpose='plugin_execution'", (task_id,)).fetchone()
-            if channel:
-                context = json.loads(channel[0])
-                return {'kind': 'plugin', 'basis': '受管插件渠道事件', 'plugin_id': context['plugin_id'],
-                        'principal_id': context['principal_id']}
-            row = conn.execute("SELECT kind,basis FROM task_origin WHERE task_id=?", (task_id,)).fetchone()
-            return dict(row) if row else {"kind": "user", "basis": "current user request"}
+            return resolve_execution(conn, task_id)
+
+    def origin(self, task_id: str) -> dict[str, Any]:
+        return self.execution(task_id).origin_record()
 
     def record_web_search(self, task_id: str, result: ToolResult) -> None:
         """External observations do not occupy local execution steps or require replay."""

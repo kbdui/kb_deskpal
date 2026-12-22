@@ -22,6 +22,12 @@ class StaticPlanner:
         self.calls.append(request)
         return self.value
 
+    def plan_context(self, request, *, memories, tools, references, llm):
+        # 模拟当前两轮规划协议。收到真实回执后收尾，不重新提交上一组工具。
+        if any(item.get("kind") == "execution_observations" for item in references):
+            return Plan("已收到执行结果。")
+        return self.plan(request, memories=memories, tools=tools)
+
 
 @pytest.fixture
 def config(tmp_path):

@@ -22,8 +22,7 @@ from deskpal.memory.contracts import MemoryRuntime, RetrievalBundle, DeletionRec
 from deskpal.planner.models import Plan
 from deskpal.planner.output import PlanningOutputError
 from deskpal.planner.ports import Planner
-from deskpal.response.composer import ResponseComposer
-from deskpal.response.templates import attach_web_sources, memory_receipt_fallback, terminal_response, tool_response_fallback
+from deskpal.response.templates import terminal_response
 from deskpal.sandbox.errors import PathViolation, PermissionDenied, ToolNotFound
 from deskpal.tasks.models import Task, TaskStatus
 from deskpal.tasks.ports import TaskManager
@@ -33,7 +32,9 @@ from deskpal.workflow.models import TaskCancellationRequested, WorkflowBlocked
 from deskpal.workflow.ports import ExecutionJournalPort
 
 from .models import AgentResult, AuthorizationRequest
-from .ports import CompanionPort
+from .ports import CompanionPort, ExecutionPort
+from .completion import TurnCompletion, collect_feedback
+from deskpal.workflow.execution import ExecutionContext
 from .context import PreparedTurn, TurnInteractionPort
 from .feedback import TurnFeedback
 
@@ -109,15 +110,15 @@ class AgentCore:
         self._proactive_publication: Any = None
         self._publication_control: Any = None
         self._feedback: TurnFeedback | None = None
-        self._channels: Any = None
+        self._execution: ExecutionPort | None = None
 
-    def attach_host(self, *, control: Any, channels: Any, can_publish: Callable[[str], bool],
+    def attach_host(self, *, control: Any, execution: ExecutionPort, can_publish: Callable[[str], bool],
                     publication: Callable[[], Any]) -> None:
         with self._lock:
             if self._running or self._closed or self._task_control is not None:
                 raise RuntimeError("Cannot replace execution host")
             self._task_control = control
-            self._channels = channels
+            self._execution = execution
             self._proactive_publication = can_publish
             self._publication_control = publication
 
@@ -565,9 +566,24 @@ class AgentCore:
         return Plan(plan.reply, tuple(calls), plan.action, _json_copy(plan.context) if plan.context is not None else None,
                     plan.organize_memory or bool(memory_requests), memory_requests)
 
-    def _planning_tools(self, task_id: str) -> tuple[Any, ...]:
-        from .capabilities import planning_tools
-        return planning_tools(self, task_id)
+    def _prepare_turn(self, execution: ExecutionContext, request: str, bundle: RetrievalBundle) -> PreparedTurn:
+        assert self._interaction is not None
+        turn = self._interaction.prepare(execution.task_id, request, bundle)
+        if self._execution:
+            if turn.task_id != execution.task_id or turn.origin != execution.origin:
+                raise WorkflowBlocked("任务来源与对话上下文不一致。")
+            if execution.conversation_id and (
+                execution.conversation_id != turn.conversation_id or execution.epoch != turn.conversation_epoch
+            ):
+                raise WorkflowBlocked("任务关联的会话或版本已变化。")
+        return turn
+
+    def _planning_tools(self, execution: ExecutionContext) -> tuple[Any, ...]:
+        from .capabilities import native_visible
+        tools = self.tools.list_tools()
+        if self._execution:
+            return self._execution.planning_tools(execution, tools)
+        return tuple(s for s in tools if native_visible(s, proactive=execution.origin == 'proactive'))
 
     def track_memory(self, task_id: str, refs: Iterable[tuple[str, int]]) -> None:
         self._task_dependencies[task_id] = tuple(sorted(set(self._task_dependencies.get(task_id, ())).union(refs)))
@@ -615,15 +631,15 @@ class AgentCore:
             task_id = self.tasks.create(request).id
         results: list[ToolResult] = []
         warnings: list[str] = []
-        memory_effects: list[str] = []
         bundle = RetrievalBundle()
         prepared: PreparedTurn | None = None
-        response_signals: dict[str, Any] = {}
+
         phase = "observe"
         try:
+            execution = self._execution.resolve(task_id) if self._execution else ExecutionContext(task_id, 'user')
             self._refresh_web_results(task_id, results)
             if confirmed_plan is None:
-                # 新请求先建立任务并审计输入；记忆管理仍由模型规划对应工具。
+                # 新请求先建立任务并审计输入。
                 self._event("task_status_changed", task_id, {"previous_status": None, "status": TaskStatus.CREATED.value})
                 self._stage(task_id, "Observe")
                 self._event("request_received", task_id, {"request": request,
@@ -645,7 +661,7 @@ class AgentCore:
                 phase = "planning"
                 # 统一准备角色、交流方式和前情检索；角色参与理解与规划，最后再组织表达。
                 if self._interaction is not None:
-                    prepared = self._interaction.prepare(task_id, request, bundle)
+                    prepared = self._prepare_turn(execution, request, bundle)
                     memories = prepared.memory_records
                     bundle = prepared.retrieval
                     self._task_dependencies[task_id] = bundle.revisions
@@ -665,7 +681,7 @@ class AgentCore:
                         initial_references.append({"kind": "current_task_amendments", "items": self._journal.consume_amendments(task_id, 0)})
                     try:
                         plan = self._plan_copy(contextual(request, memories=memories,
-                            tools=self._planning_tools(task_id), references=initial_references,
+                            tools=self._planning_tools(execution), references=initial_references,
                             llm=self._interaction.calls(task_id, "planning")))
                     finally:
                         self._refresh_web_results(task_id, results)
@@ -686,14 +702,14 @@ class AgentCore:
                         self._event('model_decision_attempt', task_id, {'round': 0, 'attempt': 2, 'observation_count': 0})
                         try:
                             plan = self._plan_copy(contextual(request, memories=memories,
-                                tools=self._planning_tools(task_id), references=references,
+                                tools=self._planning_tools(execution), references=references,
                                 llm=self._interaction.calls(task_id, 'planning')))
                         finally:
                             self._refresh_web_results(task_id, results)
                 else:
                     if prepared is not None and prepared.planning_items:
                         raise ValueError("This custom planner does not support historical execution context")
-                    plan = self._plan_copy(self.planner.plan(request, memories=memories, tools=self.tools.list_tools()))
+                    plan = self._plan_copy(self.planner.plan(request, memories=memories, tools=self._planning_tools(execution)))
                 if self._memory_runtime is not None and not self._memory_runtime.valid(bundle.revisions):
                     raise ValueError("Memory context changed while planning")
                 self._boundary(task_id)
@@ -713,7 +729,7 @@ class AgentCore:
                 if current is not None and current.status == TaskStatus.CREATED:
                     self._transition(task_id, TaskStatus.PLANNING)
                 if self._interaction is not None:
-                    prepared = self._interaction.prepare(task_id, request, bundle)
+                    prepared = self._prepare_turn(execution, request, bundle)
                 memories = prepared.memory_records if prepared is not None else ()
                 self._event("plan_confirmation_received", task_id,
                             {"authorized_tools": sorted(authorization),
@@ -721,15 +737,13 @@ class AgentCore:
             from .loop import execute_rounds
             loop_result = execute_rounds(self, task_id, request, plan, prepared,
                 memories, authorization, high_risk, results, warnings,
-                resuming=confirmed_plan is not None)
+                execution=execution, resuming=confirmed_plan is not None)
             if isinstance(loop_result, AgentResult):
                 return loop_result
             plan = loop_result
             if self._interaction is not None:
                 prepared = self._interaction.current_turn(task_id)
-            channel = self._channels.context(task_id) if self._channels else None
-            tool_delivery = channel is not None and channel.delivery == 'tools'
-            if plan.action == "quiet" and (prepared is None or prepared.origin != "proactive") and channel is None:
+            if plan.action == "quiet" and execution.origin == 'user':
                 raise ValueError("Only proactive tasks may end quietly")
             clarifying = plan.action == "clarify"
             current = self.tasks.get(task_id)
@@ -742,80 +756,34 @@ class AgentCore:
                         {'organize_memory': plan.organize_memory, 'final_action': plan.action})
             if skip_learning:
                 self._event("memory_learning_skipped", task_id, {"reason": "model_deferred", "final_action": plan.action})
-            if self._feedback is not None and not clarifying and not skip_learning:
-                try:
-                    warnings.extend(self._feedback.finish(task_id=task_id, request=request, response=plan.reply,
-                        observations=tuple(_result_data(item) for item in results), context=prepared))
-                except (TaskCancellationRequested, WorkflowBlocked):
-                    raise
-                except Exception:
-                    warnings.append("本轮反馈整理失败；已完成操作保留，继续发布实际结果。")
+            learning_receipt = collect_feedback(
+                self._feedback, task_id=task_id, request=request, plan=plan,
+                observations=tuple(_result_data(item) for item in results),
+                prepared=prepared, boundary=self._boundary, warnings=warnings,
+            )
             self._boundary(task_id)
             if self._interaction is not None and prepared is not None:
-                # 学习可能通过既有受控入口刷新角色或撤下旧记忆引用。
                 prepared = self._interaction.current_turn(task_id)
-            learning_receipt: dict[str, Any] = ({"status": "skipped", "reason": "model_deferred", "saved_understandings": []}
-                                               if skip_learning else {"status": "not_run", "saved_understandings": []})
-            if self._feedback is not None and not clarifying and not skip_learning:
-                receipt = getattr(self._feedback, 'receipt', None)
-                if callable(receipt):
-                    try:
-                        learning_receipt = receipt(task_id)
-                    except (TaskCancellationRequested, WorkflowBlocked):
-                        raise
-                    except Exception:
-                        learning_receipt = {"status": "unavailable", "saved_understandings": []}
-                        warnings.append("本轮学习回执暂不可用，不能确认保存成功。")
             facts = tuple(_result_data(item) for item in results)
+            completion = TurnCompletion(execution, plan, facts, learning_receipt)
             response = plan.reply.strip()
-            receipt_needed = not tool_delivery and plan.action == "answer" and bool(plan.memory_requests)
-            receipt_facts = tuple(item for item in facts if item["tool_name"] != "memory_search") if receipt_needed else facts
-
-            def fallback() -> str:
-                if receipt_needed:
-                    summary = memory_receipt_fallback(plan.memory_requests, learning_receipt)
-                    if receipt_facts:
-                        summary += "\n" + tool_response_fallback(receipt_facts, expression_failed=False)
-                    return summary
-                return tool_response_fallback(facts) if facts else "回复暂不可用，请重试。"
-
-            if receipt_needed:
+            if completion.needs_expression:
                 phase = "reflection"
                 self._stage(task_id, "Reflect")
-                reports = learning_receipt.get("management") or ()
-                draft_safe = not (any(item["action"] == "forget" for item in plan.memory_requests)
-                    and (learning_receipt.get("status") in {"delivery_pending", "delivery_partial", "unavailable"}
-                         or any(isinstance(item, dict) and item.get("action") == "forget" and item.get("status") == "applied"
-                                for item in reports)))
                 try:
                     self._boundary(task_id)
                     client = self._interaction.calls(task_id, "expression") if self._interaction else self.llm
-                    context_clock = next((item for item in prepared.planning_items
-                        if item.get("kind") == "context_clock"), None) if prepared is not None else None
-                    composed = ResponseComposer(client).compose(request=request, draft=response if draft_safe else "",
-                        style=prepared.style if prepared is not None else self._companion_style(request, companion_generation, warnings),
-                        additional_requirements=self._journal.consumed_amendments(task_id) if self._journal else (),
-                        authorization_rejected=bool(self._journal and self._journal.rejected_authorizations(task_id)),
-                        memory_management_requested=True, learning_receipt=learning_receipt,
-                        tool_results=receipt_facts,
-                        context_clock=context_clock,
-                        structured=getattr(client, "supports_json_output", False) is True)
-                    self._boundary(task_id)
-                    # Only host-generated, bounded protocol paths/codes cross
-                    # this boundary; provider text and exception details do not.
-                    warnings.extend(
-                        f"response_diagnostic:{item.group}:{item.field}:{item.code}"
-                        for item in composed.diagnostics[:8]
+                    reply = completion.express(
+                        client, request=request, prepared=prepared, warnings=warnings,
+                        style=prepared.style if prepared else self._companion_style(request, companion_generation, warnings),
+                        requirements=self._journal.consumed_amendments(task_id) if self._journal else (),
+                        rejected=bool(self._journal and self._journal.rejected_authorizations(task_id)),
                     )
-                    if not composed.reply_text:
-                        raise ValueError(composed.degraded_reason or "Empty expression response")
+                    self._boundary(task_id)
                     if self._companion_generation_current(companion_generation):
-                        response = composed.reply_text
-                        response_signals = {}
-                        if composed.degraded_reason:
-                            warnings.append(composed.degraded_reason)
+                        response = reply
                     else:
-                        response = fallback()
+                        response = completion.fallback()
                         warnings.append("Expression was reset; generated text and signals were discarded")
                 except (_Cancelled, TaskCancellationRequested):
                     raise
@@ -825,15 +793,12 @@ class AgentCore:
                     # changes permit a neutral, still-valid response.
                     if self._interaction is not None:
                         self._interaction.check(task_id)
-                    response = fallback()
+                    response = completion.fallback()
                     warnings.append("Expression context changed; using neutral feedback")
                 except Exception:
-                    response = fallback()
+                    response = completion.fallback()
                     warnings.append("Response generation failed; authoritative evidence is unchanged")
             self._boundary(task_id)
-            if prepared is not None and prepared.origin == 'proactive':
-                if plan.action == 'quiet' or (self._proactive_publication is not None and not self._proactive_publication(task_id)):
-                    response = ''
             phase = "completion audit and task storage"
             # 终态提交与对话发布按隐私屏障排序，避免清理后又发布旧上下文。
             with self._companion_lock, (self._publication_control() if self._publication_control is not None else nullcontext()), (self._interaction.publication(task_id)
@@ -841,27 +806,20 @@ class AgentCore:
                 # Order publication with privacy reset as well as generation.
                 # Optional memory work may have outlasted the expression call.
                 if companion_generation != self._companion_generation:
-                    response = fallback()
-                    response_signals = {}
+                    response = completion.fallback()
                     warnings.append("Expression context was reset before completion; optional expression was discarded")
                 if self._interaction is not None:
                     try:
                         self._interaction.check(task_id, expression=True)
                     except WorkflowBlocked:
                         self._interaction.check(task_id)
-                        response = fallback()
-                        response_signals = {}
+                        response = completion.fallback()
+
                 if self._journal is not None and self._journal.unconsumed_amendments(task_id):
                     warnings.append("有追加要求未赶上最后一次模型判断，未纳入本次执行；请继续发起续办。")
-                if tool_delivery or plan.action == 'quiet' or (
-                    prepared is not None and prepared.origin == 'proactive' and self._proactive_publication is not None
-                    and not self._proactive_publication(task_id)
-                ):
-                    response = ''
-                if response and plan.action == 'answer':
-                    response = attach_web_sources(response, facts)
+                response = completion.deliver(response, self._proactive_publication)
                 payload = {"response": response, "tool_results": list(facts),
-                           "warnings": list(warnings), "memory_effects": memory_effects,
+                           "warnings": list(warnings), "memory_effects": [],
                            "final_action": plan.action, "organize_memory": plan.organize_memory,
                            "learning_receipt": learning_receipt}
                 if clarifying:
@@ -875,7 +833,7 @@ class AgentCore:
                     if latest is not None and latest.status == TaskStatus.COMPLETED:
                         try:
                             self._interaction.publish(prepared, request, response,
-                                facts=facts, signals=response_signals)
+                                facts=facts, signals={})
                         except Exception:
                             # Optional presentation/context cannot rewrite a
                             # reliably committed task or replay its tools.
@@ -885,7 +843,7 @@ class AgentCore:
                 if latest is not None and latest.status == TaskStatus.CANCELLED:
                     return self._cancelled_result(task_id, results)
             return AgentResult(task_id, TaskStatus.COMPLETED, response, tuple(results),
-                               warnings=tuple(warnings), memory_effects=tuple(memory_effects))
+                               warnings=tuple(warnings))
         except _Cancelled:
             return self._cancelled_result(task_id, results)
         except TaskCancellationRequested:

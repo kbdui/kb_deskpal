@@ -131,7 +131,7 @@ class QqInteraction:
             self.app._humanization.save_context(task_id, sha256(canonical(items).encode()).hexdigest(), items, refs, 'planning')
             self.app._humanization.save_context(task_id, sha256(b'qq-expression').hexdigest(), (), refs, 'expression')
         turn = PreparedTurn(task_id, self.app._humanization.privacy()['epoch'],
-            conversation_id='plugin:qq:' + context.account_id + ':' + context.conversation_id,
+            conversation_id=context.session_id,
             planning_items=tuple(items), history=history, role_id=role['role_id'], role_revision=role['revision'],
             role_json=canonical(role), origin='plugin', profile_id=self.app.config.storage.data_dir.name,
             memories=tuple(record.content for record in bundle.records), memory_records=bundle.records, retrieval=bundle,

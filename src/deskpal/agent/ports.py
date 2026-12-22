@@ -3,8 +3,20 @@
 from typing import Any, Iterable, Protocol
 
 from deskpal.tasks.models import Task
+from deskpal.tools.models import ToolSpec
+from deskpal.workflow.execution import ExecutionContext
 
 from .models import AgentResult
+
+
+class ExecutionPort(Protocol):
+    """宿主还原任务身份，Agent 无须知道插件实现和数据库结构。"""
+
+    def resolve(self, task_id: str) -> ExecutionContext: ...
+
+    def planning_tools(self, context: ExecutionContext, tools: Iterable[ToolSpec]) -> tuple[ToolSpec, ...]: ...
+
+    def read_only(self, context: ExecutionContext) -> frozenset[str]: ...
 
 
 class CompanionPort(Protocol):

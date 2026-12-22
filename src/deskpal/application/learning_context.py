@@ -151,15 +151,16 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
         previous_summary=previous, now=now.isoformat())
     if request and context.origin != 'plugin':
         with learning.app.store.read_connection() as db:
+            execution = learning.app.execution.resolve(task_id)
             row = db.execute("""SELECT w.origin,w.criteria,s.number,s.progress,a.goal,i.title AS topic
                 FROM work_stage s JOIN work_item w USING(root_task) JOIN attention a ON a.id=s.attention_id
                 LEFT JOIN interest_topic i ON i.id=w.topic_id AND i.use_policy='cloud_allowed' AND i.status='active'
-                WHERE a.task_id=? OR s.attention_id IN (SELECT attention_id FROM work_checkpoint WHERE source_task=?)
-                ORDER BY s.number DESC LIMIT 1""", (task_id, task_id)).fetchone()
+                WHERE s.attention_id=? OR s.attention_id IN (SELECT attention_id FROM work_checkpoint WHERE source_task=?)
+                ORDER BY s.number DESC LIMIT 1""", (execution.attention_id, task_id)).fetchone()
             if row:
                 payload['work'] = dict(row)
             from deskpal.proactive.pursuits import current
-            goal = current(db, task_id)
+            goal = current(db, task_id) if execution.goal_id else None
             if goal and (goal['use_policy']=='cloud_allowed' or learning.app._interaction.allow_restricted):
                 payload['character_goal'] = {k:goal[k] for k in ('title','motivation','status','progress','decision_reason')}
     if management:

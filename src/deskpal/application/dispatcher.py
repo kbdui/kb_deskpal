@@ -13,6 +13,7 @@ from deskpal.agent.core import AgentCore
 from deskpal.agent.models import AgentResult
 from deskpal.tasks.models import Task, TaskStatus
 from deskpal.tools.models import ToolResult
+from deskpal.workflow.execution import TaskOrigin
 from deskpal.workflow.journal import ExecutionJournal
 from deskpal.workflow.models import QueueFull, TaskCancellationRequested, WorkflowBlocked
 from deskpal.workflow.tasks import PersistentTaskManager
@@ -87,14 +88,15 @@ class SubmissionDispatcher:
     def submit(self, request: str, *, command_id: str, authorized_tools: frozenset[str],
                high_risk_authorized_tools: frozenset[str], dependencies: tuple[Any, ...] = (),
                use_policy: str = "cloud_allowed",
-               register: Callable[[Task], None] | None = None) -> Task:
+               register: Callable[[Task], None] | None = None,
+               origin: TaskOrigin = 'user') -> Task:
         with self._condition:
             self._accepting()
             self._prune_operations()
             registered: str | None = None
             try:
                 with self.tasks.store.transaction():
-                    task = self.tasks.submit(request, command_id=command_id,
+                    task = self.tasks.submit(request, command_id=command_id, origin=origin,
                                              dependencies=dependencies, use_policy=use_policy)
                     if register is not None:
                         register(task)

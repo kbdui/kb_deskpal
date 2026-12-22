@@ -294,7 +294,8 @@ class InteractionCoordinator:
         repository = self.conversations.repository
         persistent = not identity.startswith("single:") and repository is not None and repository.contains(identity)
         role = self._role(identity, epoch, task_id)
-        origin = self.privacy.journal.origin(task_id)
+        execution = self.privacy.journal.execution(task_id)
+        origin = execution.origin_record()
         saved = self.persistence.context(task_id, "planning")
         history: tuple[Mapping[str, Any], ...] = ()
         warnings: list[str] = list(bundle.warnings)
@@ -417,7 +418,7 @@ class InteractionCoordinator:
             use_policy=use_policy, profile_id=self.profile_id, runtime_id=self.runtime_id,
             role_id=role["role_id"], role_revision=role["revision"], retrieval=bundle,
             conversation_summary=next((item for item in planning if item.get("kind") == "conversation_summary"), None))
-        result = replace(result, origin=origin["kind"])
+        result = replace(result, origin=execution.origin)
         with self._lock:
             self._prepared[task_id] = result
         self.check(task_id)
