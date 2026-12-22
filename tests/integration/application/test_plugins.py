@@ -98,6 +98,7 @@ def test_workflow_seven_upgrades_to_plugin_storage_without_losing_data(tmp_path)
     path = tmp_path / "workflow.sqlite3"
     WorkflowStore(path).close()
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE chat_upload")
         db.execute("DROP TABLE plugin_state")
         db.execute("DROP TABLE plugin_event")
         db.execute("DROP TABLE conversation_exchange")
@@ -107,7 +108,7 @@ def test_workflow_seven_upgrades_to_plugin_storage_without_losing_data(tmp_path)
     store = WorkflowStore(path)
     try:
         with store.read_connection() as db:
-            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == 11
+            assert db.execute("SELECT version FROM schema_version").fetchone()[0] == 12
             assert db.execute("SELECT epoch FROM privacy_control").fetchone()[0] == 7
             assert db.execute("SELECT COUNT(*) FROM plugin_state").fetchone()[0] == 0
     finally:

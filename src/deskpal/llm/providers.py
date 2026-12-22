@@ -5,6 +5,7 @@ readable response, optionally a context manager. Such transports are trusted to
 preserve the default transport's prohibition on credential-bearing redirects.
 """
 
+import base64
 import errno
 import http.client
 import json
@@ -449,7 +450,15 @@ class OpenAILLMProvider:
             if message.role == "tool":
                 inputs.append({"type": "function_call_output", "call_id": message.tool_call_id, "output": message.content})
                 continue
-            if message.content or not message.tool_calls:
+            if message.images:
+                if message.role != "user" or self._provider != "deepseek":
+                    raise LLMError("Unsupported image input")
+                parts = [{"type": "input_text", "text": message.content}]
+                for mime, data in message.images:
+                    parts.append({"type": "input_image", "image_url": "data:" + mime + ";base64," +
+                                  base64.b64encode(data).decode("ascii")})
+                inputs.append({"role": message.role, "content": parts})
+            elif message.content or not message.tool_calls:
                 inputs.append({"role": message.role, "content": message.content})
             for call in message.tool_calls:
                 inputs.append({"type": "function_call", "call_id": call.call_id, "name": call.name,

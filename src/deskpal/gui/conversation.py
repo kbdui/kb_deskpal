@@ -47,6 +47,10 @@ class ChatCoordinator(QObject):
         self.cursors: dict[str, Any] = {}
         self.more: dict[str, bool] = {}
         self.accepted: dict[str, tuple[int, str]] = {}
+        from .uploads import UploadDrafts
+        self.uploads = UploadDrafts(self)
+        self.uploads.changed.connect(self.timeline_changed)
+        self.uploads.notice.connect(self.notice)
         self.drafts: dict[str, Draft] = {}
         self._draft_revision = 0
         self.reviews: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -270,7 +274,12 @@ class ChatCoordinator(QObject):
             self.notice.emit("这段会话已归档，恢复后可以继续聊天；草稿已保留。"); return
         if len(self.submissions) >= 32:
             self.notice.emit("正在核对多条消息回执，请等当前请求处理后再发送。"); return
-        if not self.model_ready or not draft.text.strip():
+        if identity in self.uploads.busy:
+            self.notice.emit("正在读取附件，请稍后发送。")
+            return
+        files = self.uploads.files.get(identity, ())
+        message = draft.text if draft.text.strip() else "请阅读并概括这些附件。" if files else ""
+        if not self.model_ready or not message:
             self.notice.emit("请先在设置中完成模型连接，再发送消息。" if not self.model_ready else "请写下要说的话。")
             return
         if len(draft.text) > 20000 or len(draft.text.encode("utf-8")) > 64000:
@@ -280,23 +289,33 @@ class ChatCoordinator(QObject):
         if "context_epoch" not in conversation and "epoch" not in conversation:
             self.load(identity); self.notice.emit("正在读取会话版本，请稍后发送。"); return
         command = str(uuid4())
-        record: dict[str, Any] = {"command_id": command, "conversation_id": identity, "draft_revision": draft.revision, "request": draft.text, "at": monotonic(), "state": "正在发送"}
+        record: dict[str, Any] = {"command_id": command, "conversation_id": identity, "draft_revision": draft.revision, "request": message, "at": monotonic(), "state": "正在发送"}
         self.submissions[command] = record
-        record["parameters"] = {"request": draft.text, "conversation_id": identity, "expected_context_epoch": conversation.get("context_epoch", conversation.get("epoch")), "command_id": command}
+        record["parameters"] = {"request": message, "conversation_id": identity, "expected_context_epoch": conversation.get("context_epoch", conversation.get("epoch")), "command_id": command}
         record['operation'] = 'task_answer' if target_task else 'submit'
         if target_task:
             if len(draft.text.encode('utf-8')) > 8192:
                 self.submissions.pop(command, None)
                 self.notice.emit('补充回答最多 8 KiB，请拆分后发送。'); return
-            record['parameters'] = dict(task_id=target_task, content=draft.text, command_id=command,
+            record['parameters'] = dict(task_id=target_task, content=message, command_id=command,
                 conversation_id=identity, expected_context_epoch=conversation.get('context_epoch', conversation.get('epoch')),
                 expected_revision=target_revision)
+        if files:
+            record["parameters"]["uploads"] = files
+            record["uploads"] = [f.meta() for f in files]
+            record["original_text"] = draft.text
         receipt = self.channel.send(record["operation"], record["parameters"], lambda data: self._submitted(command, data))
         if receipt is None:
             self.submissions.pop(command, None)
             self.notice.emit("未能提交，原文已保留在输入框。")
             return
         # 此后原文归待受理记录所有。迟到的回执不能清空下一份草稿。
+        if files:
+            self.uploads.set(identity, ())
+            if not draft.text:
+                self._draft_revision += 1
+                draft.revision = self._draft_revision
+                self.draft_changed.emit(identity, "", draft.revision)
         self.edit_draft(identity, "")
         self.timeline_changed.emit(identity)
 
@@ -306,7 +325,9 @@ class ChatCoordinator(QObject):
         # 先让两个窗口交出尚在防抖期的文字，避免直接覆盖下一句。
         self.flush_requested.emit()
         draft = self.draft(identity)
-        if not draft.text and self.edit_draft(identity, item["request"]):
+        if (not draft.text and identity not in self.uploads.files and identity not in self.uploads.busy
+                and self.edit_draft(identity, item.get("original_text", item["request"]))):
+            self.uploads.set(identity, item["parameters"].get("uploads", ()))
             self.submissions.pop(command)
         else:
             item.update(returned=True, retryable=False, state="未受理，原文已保留")
@@ -321,7 +342,13 @@ class ChatCoordinator(QObject):
         self.flush_requested.emit()
         identity = item["conversation_id"]
         text = self.draft(identity).text
-        if self.edit_draft(identity, item["request"] + ("\n" + text if text else "")):
+        files = item["parameters"].get("uploads", ())
+        if files and (identity in self.uploads.files or identity in self.uploads.busy):
+            self.notice.emit("请先处理当前附件，再取回上条消息。")
+            return
+        if self.edit_draft(identity, item.get("original_text", item["request"]) + ("\n" + text if text else "")):
+            if files:
+                self.uploads.set(identity, files)
             self.submissions.pop(command)
             self.timeline_changed.emit(identity)
 
@@ -566,6 +593,7 @@ class ChatCoordinator(QObject):
 
     def clear_sensitive(self, epoch: int = 0) -> None:
         self.channel.invalidate()
+        self.uploads.clear()
         self.timelines.clear(); self.conversations.clear(); self.cursors.clear(); self.more.clear(); self.drafts.clear()
         self.reviews.clear(); self.grants.clear(); self.accepted.clear(); self.submissions.clear(); self.task_commands.clear(); self.task_pending.clear(); self._reads.clear(); self._review_queue.clear(); self.default_id = ""
         self._review_views.clear()

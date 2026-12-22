@@ -8,6 +8,7 @@ Rectangle {
     implicitHeight: controls.implicitHeight+20
     radius: 10
     border.color: edit.activeFocus ? Theme.accent : Theme.line
+    readonly property var files:hub.chat.files||[]
     property string session: ""
     property int revision: -1
     property bool dirty: false
@@ -56,8 +57,18 @@ Rectangle {
         let submitted=edit.text
         flush()
         if(edit.text!==submitted)return
-        if(edit.text.trim()) hub.send("submit",{id:session,text:edit.text,base:revision,
+        if(edit.text.trim() || files.length) hub.send("submit",{id:session,text:edit.text,base:revision,
             target:target?.task_id || "",revision:target?.revision || 0})
+    }
+    DropArea {
+        anchors.fill:parent; z:5
+        enabled:edit.enabled && !hub.chat.readingFiles
+        onEntered:drag=>drag.accepted=drag.hasUrls
+        onDropped:drop=>{
+            if(drop.hasUrls){hub.send("upload-drop",{urls:Array.from(drop.urls,u=>u.toString())});drop.acceptProposedAction()}
+        }
+        Rectangle { anchors.fill:parent; visible:parent.containsDrag; color:Theme.tint; border.color:Theme.accent; radius:10
+            Label { anchors.centerIn:parent; text:"松开添加附件" } }
     }
     Timer { id:sync; interval:180; onTriggered:compose.flush() }
     Connections {
@@ -68,6 +79,7 @@ Rectangle {
     Connections {
         target: hub
         function onResult(kind,d) {
+            if(kind==="paste-text") edit.paste()
             if(kind==="draft") compose.apply(d)
             if(kind==="chat" || kind==="draft") compose.pinQuestion()
             if(kind==="clear") {
@@ -103,6 +115,30 @@ Rectangle {
                 }
             }
         }
+        Caption { visible:!!hub.chat.readingFiles; text:"正在读取附件…"; muted:true }
+        ListView {
+            visible:count>0; Layout.fillWidth:true; Layout.preferredHeight:40
+            orientation:ListView.Horizontal; clip:true; spacing:6
+            onCountChanged:if(count) Qt.callLater(positionViewAtEnd)
+            model:compose.files
+            delegate:Row {
+                id:fileRow
+                required property int index
+                required property var modelData
+                Button {
+                    width:Math.min(190,compose.width-90)
+                    text:elided.elidedText
+                    TextMetrics { id:elided; text:fileRow.modelData.name; elide:Text.ElideMiddle; elideWidth:parent.width-28 }
+                    onClicked:hub.send("upload-inspect",{index:fileRow.index})
+                }
+                ToolButton { text:"×"; Accessible.name:"移除 "+fileRow.modelData.name; onClicked:hub.send("upload-remove",{index:fileRow.index}) }
+            }
+            ScrollBar.horizontal:ScrollBar {}
+        }
+        Caption {
+            visible:compose.files.length>0
+            muted:true; text:"将向 DeepSeek 发送原图或提取的文字。点击文件名预览。"
+        }
         ScrollView {
             Layout.fillWidth:true
             Layout.preferredHeight:Math.min(hub.pet?100:180,Math.max(hub.pet?50:78,edit.contentHeight+12))
@@ -128,6 +164,9 @@ Rectangle {
                 }
                 onActiveFocusChanged: if(!activeFocus && !inputMethodComposing) compose.flush()
                 Keys.onPressed:event=>{
+                    if (event.matches(StandardKey.Paste) && !inputMethodComposing) {
+                        event.accepted=true; hub.send("upload-paste"); return
+                    }
                     if((event.key===Qt.Key_Return || event.key===Qt.Key_Enter) && !(event.modifiers&Qt.ShiftModifier) && !inputMethodComposing) {
                         event.accepted=true
                         if(!event.isAutoRepeat) compose.submit()
@@ -136,8 +175,14 @@ Rectangle {
             }
         }
         RowLayout {
+            Button {
+                objectName:"filePicker"; text:"＋ 附件"; flat:true
+                enabled:edit.enabled && !hub.chat.readingFiles && compose.files.length<4
+                ToolTip.visible:hovered; ToolTip.text:"图片、PDF、Office、文本和代码 · 单个 8 MiB，合计 12 MiB"
+                onClicked:hub.send("upload-pick")
+            }
             Caption { muted:true; text:hub.chat.available && !hub.chat.modelReady?"请先设置模型连接":hub.pet?"Enter 发送":"Enter 发送    Shift + Enter 换行" }
-            Button { id:sendButton; highlighted:true; text:"发送"; enabled:!!hub.chat.canSend && !compose.blocked && !!edit.text.trim() && compose.session===hub.chat.id; onClicked:compose.submit() }
+            Button { id:sendButton; highlighted:true; text:"发送"; enabled:!!hub.chat.canSend && !compose.blocked && !hub.chat.readingFiles && (!!edit.text.trim() || compose.files.length>0) && compose.session===hub.chat.id; onClicked:compose.submit() }
         }
     }
 }

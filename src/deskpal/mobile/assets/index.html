@@ -33,8 +33,10 @@
     <div id="pending" class="pending" hidden></div>
     <form id="compose">
       <div id="target-row" hidden><label>发送到<select id="target" aria-label="消息用途"></select><button id="new-topic" type="button">× 新话题</button></label></div>
+      <div id="selected-files" hidden></div>
+      <input id="file-picker" type="file" multiple hidden>
       <textarea id="input" rows="3" maxlength="20000" aria-label="聊天消息" placeholder="正在读取会话…" disabled></textarea>
-      <div class="compose-foot"><span>Enter 发送 · Shift + Enter 换行</span><button id="send" class="primary" type="submit" aria-label="发送" disabled>↑</button></div>
+      <div class="compose-foot"><button type="button" id="attach">＋ 附件</button><span>Enter 发送 · Shift + Enter 换行</span><button id="send" class="primary" type="submit" aria-label="发送" disabled>↑</button></div>
     </form>
   </main>
   <dialog id="detail"><div class="dialog-head"><h2>执行记录</h2><button id="close-detail" aria-label="关闭">×</button></div><div id="detail-body"></div></dialog>

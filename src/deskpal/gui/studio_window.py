@@ -95,6 +95,9 @@ class StudioChatSurface(StudioSurface):
         coordinator.notice.connect(self._toast)
         coordinator.appearance.image_changed.connect(self._image)
         coordinator.bridge.privacy_changed.connect(self._privacy)
+        self._choosing_file = False
+        self._upload_reads: dict[str, tuple[str, str]] = {}
+        coordinator.bridge.image_reply.connect(self._upload_reply)
         if coordinator.preferences is not None:
             coordinator.preferences.changed.connect(self._prefs)
 
@@ -189,7 +192,7 @@ class StudioChatSurface(StudioSurface):
                 if task == self.selected_task:
                     reviews[task]["records"] = studio_operation_records(review)
                 events[task] = scheduled_from_review(review)
-        submissions = [{key: item.get(key) for key in ("request", "state", "retryable", "returned")} | {"command_id": command}
+        submissions = [{key: item.get(key) for key in ("request", "state", "retryable", "returned", "uploads")} | {"command_id": command}
                        for command, item in c.submissions.items() if item["conversation_id"] == identity]
         display_items = []
         for item in items:
@@ -204,6 +207,8 @@ class StudioChatSurface(StudioSurface):
             display_items.append(item)
         payload = {
             "id": identity, "default": c.default_id, "title": selected.get("title"), "items": display_items,
+            "files": [f.meta() for f in c.uploads.files.get(identity, ())],
+            "readingFiles": identity in c.uploads.busy,
             "sessions": [{"id": key, "title": item.get("title") or "未命名会话",
                           "archived": bool(item.get("archived_at") or item.get("archived"))}
                          for key, item in c.conversations.items()],
@@ -246,6 +251,7 @@ class StudioChatSurface(StudioSurface):
             self.port.publish('message-accepted', dict(id=identity, task=task, revision=revision))
 
     def _privacy(self, *_: Any) -> None:
+        self._upload_reads.clear()
         self.identity = ""
         self._watch()
         self._reset_history()
@@ -316,6 +322,9 @@ class StudioChatSurface(StudioSurface):
             self.expand_requested.emit(self.identity, "")
             return
         if not c.available:
+            return
+        if action.startswith("upload-") and self.identity:
+            self._upload_action(action, args)
             return
         if action == "session" and args.get("id") in c.conversations:
             self._select(args["id"])
@@ -429,9 +438,6 @@ class StudioChatSurface(StudioSurface):
     def _conversation_action(self, action: str, args: dict) -> None:
         c = self.chat_coordinator
         identity = args.get("id") if action == "clear-history" else args.get("id", self.identity)
-        if action != "clear-history" and identity != self.identity:
-            self._toast("当前会话已切换，请重新打开管理窗口。")
-            return
         if identity not in c.conversations:
             return
         if action == "clear-history":
@@ -449,7 +455,8 @@ class StudioChatSurface(StudioSurface):
                     c.update_conversation(identity, archived=archived)
             elif action == "delete-session":
                 c.remove_conversation(identity, True)
-                self._select(c.default_id)
+                if identity == self.identity:
+                    self._select(c.default_id)
 
     def _load_message_part(self, args: dict) -> None:
         offset = args.get("offset")
@@ -477,6 +484,81 @@ class StudioChatSurface(StudioSurface):
 
         c.channel.send("conversation_item", {"id": identity, "item_id": item_id, "offset": offset,
                                              "limit": 32768}, done)
+
+    def _upload_action(self, action: str, args: dict) -> None:
+        from deskpal.conversation.extract import FILTER
+        key = self.identity
+        drafts = self.chat_coordinator.uploads
+        if action in {"upload-view", "upload-reuse", "upload-save"}:
+            item, uid = args.get("item"), args.get("file")
+            if not any(row["id"] == item and any(f["id"] == uid for f in row.get("uploads", ()))
+                       for row in self._items()):
+                return
+            try:
+                ticket = self.chat_coordinator.bridge.send_image("chat_upload",
+                    dict(conversation=key, item=item, identity=uid))
+                self._upload_reads[ticket] = (key, action)
+            except (BufferError, ValueError):
+                self._toast("附件暂时无法读取，请稍后重试。")
+            return
+        if action == "upload-pick":
+            self._choosing_file = True
+            try:
+                paths, _ = QFileDialog.getOpenFileNames(self, "添加聊天附件", "", FILTER)
+            finally:
+                self._choosing_file = False
+            if key == self.identity:
+                drafts.load(key, paths)
+        elif action == "upload-drop":
+            urls = [QUrl(path) for path in args.get("urls", [])]
+            if all(url.isLocalFile() and not url.host() for url in urls):
+                drafts.load(key, [url.toLocalFile() for url in urls])
+            else:
+                self._toast("仅支持拖入本地文件。")
+        elif action == "upload-paste":
+            clipboard = QApplication.clipboard()
+            mime = clipboard.mimeData()
+            if mime is not None and mime.hasUrls() and all(url.isLocalFile() for url in mime.urls()):
+                self._upload_action("upload-drop", {"urls": [url.toString() for url in mime.urls()]})
+            elif mime is not None and mime.hasImage():
+                drafts.load(key, image=clipboard.image())
+            else:
+                self.port.publish("paste-text", {})
+        elif action in {"upload-remove", "upload-inspect"}:
+            index = int(args.get("index", -1))
+            files = drafts.files.get(key, ())
+            if 0 <= index < len(files):
+                if action == "upload-remove":
+                    drafts.set(key, files[:index] + files[index+1:])
+                else:
+                    self._preview_upload(files[index])
+
+    def _preview_upload(self, file) -> None:
+        url = "data:" + file.mime + ";base64," + base64.b64encode(file.content).decode() if file.mime else ""
+        self.port.publish("upload-preview", dict(name=file.name, text=file.text, url=url))
+
+    def _upload_reply(self, reply: dict) -> None:
+        pending = self._upload_reads.pop(reply.get("request_id"), None)
+        if not pending or self.identity != pending[0]:
+            return
+        file = reply.get("upload")
+        if not file:
+            self._toast("附件已清理或暂不可用。")
+        elif pending[1] == "upload-view":
+            self._preview_upload(file)
+        elif pending[1] == "upload-reuse":
+            self.chat_coordinator.uploads.add(self.identity, (file,))
+        else:
+            from PySide6.QtCore import QSaveFile
+            self._choosing_file = True
+            try:
+                target, _ = QFileDialog.getSaveFileName(self, "另存附件", file.name)
+            finally:
+                self._choosing_file = False
+            if target and self.identity == pending[0]:
+                out = QSaveFile(target)
+                if not (out.open(QIODevice.WriteOnly) and out.write(file.content)==len(file.content) and out.commit()):
+                    self._toast("附件未能保存。")
 
     def _workspace_attachment(self, action: str, args: dict) -> None:
         item_id, attachment_id = args.get("item_id"), args.get("attachment_id")
@@ -703,6 +785,7 @@ class StudioWindow(StudioChatSurface):
     def has_unsaved_content(self) -> bool:
         self.chat_coordinator.flush_requested.emit()
         return (self._role_dirty or bool(self.chat_coordinator.submissions) or bool(self._asset_pending) or
+                bool(self.chat_coordinator.uploads.files or self.chat_coordinator.uploads.busy) or
                 any(draft.text.strip() for draft in self.chat_coordinator.drafts.values()))
 
     def confirm_exit(self) -> bool:
@@ -1349,7 +1432,7 @@ class StudioPetChat(StudioChatSurface):
             QTimer.singleShot(0, self, self._hide_if_inactive)
 
     def _hide_if_inactive(self) -> None:
-        if not self.isActiveWindow():
+        if not self._choosing_file and not self.isActiveWindow():
             self.hide()
 
     def closeEvent(self, event: QCloseEvent) -> None:

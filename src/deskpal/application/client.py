@@ -14,7 +14,7 @@ FIELDS = {
     "conversation_create": {"title", "command_id"},
     "conversation_timeline": {"id", "before", "after", "limit", "known_revision"},
     "conversation_item": {"id", "item_id", "offset", "limit"},
-    "submit": {"request", "command_id", "conversation_id", "expected_conversation_epoch", "expected_context_epoch"},
+    "submit": {"request", "uploads", "command_id", "conversation_id", "expected_conversation_epoch", "expected_context_epoch"},
     "command_status": {"command_id"},
     "task_updates": {"task_ids", "known_revisions"},
     "task_review": {"task_id"},
@@ -23,7 +23,7 @@ FIELDS = {
     "task_pause": {"task_id", "command_id"},
     "task_continue": {"task_id", "command_id"},
     "task_append_requirement": {"task_id", "content", "command_id"},
-    "task_answer": {"task_id", "content", "command_id", "conversation_id", "expected_context_epoch", "expected_revision"},
+    "task_answer": {"task_id", "uploads", "content", "command_id", "conversation_id", "expected_context_epoch", "expected_revision"},
     "cancel": {"task_id", "command_id"},
     "reject_tools": {"task_id", "command_id", "plan_hash", "expected_revision"},
 }

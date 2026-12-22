@@ -60,8 +60,9 @@ Rectangle {
         case "service": service=d; break
         case "clear":
             dialog.close(); dialog.callback=null; detail.clear(); dialog.title=""
-            preview.close(); preview.url=""; roleDraft=null; service={}; feedback={}
+            uploadView.close(); uploadView.file={}; preview.close(); preview.url=""; roleDraft=null; service={}; feedback={}
             dataSets={}; images={}; chat={}; toast(""); break
+        case "upload-preview": uploadView.file=d; uploadView.open(); break
         case "asset-preview": preview.url=d.url; preview.open(); break
         case "data":
             if(d.key==="role" && d.saved)roleDraft=null
@@ -72,6 +73,21 @@ Rectangle {
         result(key,d)
     }
     onPrefsChanged: { Theme.mode=prefs.theme||"auto"; Theme.compact=prefs.density==="compact" }
+    Dialog {
+        id:uploadView; objectName:"uploadPreview"; parent:Overlay.overlay; anchors.centerIn:parent; modal:true
+        property var file:({})
+        title:"附件预览"; width:Math.min(860,hub.width-32); height:Math.min(720,hub.height-40)
+        standardButtons:Dialog.Close
+        onClosed:file=({})
+        contentItem:ColumnLayout {
+            Caption { text:uploadView.file.name||""; maximumLineCount:2; elide:Text.ElideMiddle }
+            Image { visible:!!uploadView.file.url; Layout.fillWidth:true; Layout.fillHeight:true
+                cache:false; fillMode:Image.PreserveAspectFit; source:uploadView.file.url||""; asynchronous:true }
+            ScrollView { visible:!uploadView.file.url; Layout.fillWidth:true; Layout.fillHeight:true; contentWidth:availableWidth
+                TextArea { readOnly:true; textFormat:TextEdit.PlainText; wrapMode:TextEdit.Wrap; selectByMouse:true; text:uploadView.file.text||"" }
+            }
+        }
+    }
     Dialog {
         id:preview; parent:Overlay.overlay; anchors.centerIn:parent; modal:true
         title:"预览图片"; property string url:""

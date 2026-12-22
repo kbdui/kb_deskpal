@@ -52,6 +52,9 @@ def _error(exc: Exception) -> dict[str, str]:
     from deskpal.maintenance.errors import MaintenanceError
     if isinstance(exc, (AssetError, MaintenanceError)):
         return {"code": exc.code, "message": exc.message}
+    from deskpal.conversation.uploads import UploadError
+    if isinstance(exc, UploadError):
+        return {"code": "Rejected", "message": str(exc)}
     kind = type(exc).__name__
     if kind == "QueueFull":
         return {"code": "QueueFull", "message": "任务队列已满，请稍后重试。"}
@@ -239,10 +242,16 @@ class ApplicationBridge(QObject):
                          "pending_commands": self.pending_count}})
             return request_id
         try:
-            serialized = json.dumps(parameters or {}, ensure_ascii=False, allow_nan=False)
+            params = dict(parameters or {})
+            files = params.pop("uploads", ()) if operation in {"submit", "task_answer"} else ()
+            serialized = json.dumps(params, ensure_ascii=False, allow_nan=False)
             if len(serialized.encode("utf-8")) > MAX_PARAMETERS_BYTES:
                 raise ValueError("Command too large")
             copied: dict[str, Any] = json.loads(serialized)
+            if files:
+                from deskpal.conversation.uploads import validate
+                validate(files)
+                copied["uploads"] = files
         except (TypeError, ValueError, UnicodeError):
             self._reject(request_id, operation, generation, "Rejected", "请求参数无效或过大。")
             return request_id
@@ -602,10 +611,11 @@ class ApplicationBridge(QObject):
 
     def send_image(self, operation: str, parameters: dict[str, Any], generation: int = 0) -> str:
         """Dedicated bounded binary lane. Only the receiving GUI creates QPixmap."""
-        if operation != "asset_preview":
+        if operation not in {"asset_preview", "chat_upload"}:
             raise ValueError("Unsupported image operation")
         copied = json.loads(json.dumps(parameters, allow_nan=False))
-        if set(copied) - {"token", "asset_id", "max_edge"} or len(json.dumps(copied)) > 4096:
+        fields = {"conversation", "item", "identity"} if operation == "chat_upload" else {"token", "asset_id", "max_edge"}
+        if set(copied) - fields or len(json.dumps(copied)) > 4096:
             raise ValueError("Invalid preview parameters")
         with self._lock:
             if self._closing.is_set() or self._state != "Ready" or len(self._image_pending) >= 7:
@@ -633,12 +643,18 @@ class ApplicationBridge(QObject):
                 try:
                     if self._app is None:
                         raise RuntimeError("Not ready")
-                    preview = self._app.asset_preview(**command.parameters)
-                    from dataclasses import asdict
-                    value = asdict(preview) if not isinstance(preview, dict) else dict(preview)
-                    if not isinstance(value.get("png"), bytes) or len(value["png"]) > 5 * 1024 * 1024:
-                        raise ValueError("Invalid preview")
-                    envelope.update(ok=True, image=value)
+                    if command.operation == "chat_upload":
+                        from deskpal.conversation.uploads import lookup
+                        with self._app.store.read_connection() as db:
+                            file = lookup(db, **command.parameters)
+                        envelope.update(ok=True, upload=file)
+                    else:
+                        preview = self._app.asset_preview(**command.parameters)
+                        from dataclasses import asdict
+                        value = asdict(preview) if not isinstance(preview, dict) else dict(preview)
+                        if not isinstance(value.get("png"), bytes) or len(value["png"]) > 5 * 1024 * 1024:
+                            raise ValueError("Invalid preview")
+                        envelope.update(ok=True, image=value)
                 except Exception as exc:
                     envelope.update(ok=False, error=_error(exc))
                 finally:

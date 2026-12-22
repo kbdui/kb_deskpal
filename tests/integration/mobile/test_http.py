@@ -150,3 +150,22 @@ def test_busy_port_reports_stopped_state_without_breaking_desktop(tmp_path):
         state = runtime.local("mobile_enable", {"bind": "127.0.0.1", "port": occupied.getsockname()[1], "public_origin": ""})
         assert state["enabled"] is False and state["error"]
         assert runtime.store.configuration()["enabled"] is False
+
+
+def test_only_paired_chat_commands_can_upload(tmp_path):
+    import base64
+
+    with running(tmp_path) as (runtime, port):
+        cookie, session, _ = pair(runtime)
+        headers = {"X-Deskpal-CSRF": session["csrf"]}
+        file = {"name":"notes.txt", "data":base64.b64encode(b"A"*50000).decode()}
+        params = dict(request="read", command_id="cmd", conversation_id="id",
+                      expected_conversation_epoch=1, uploads=[file])
+        body = command(runtime, session, "submit", params)
+        assert request(runtime, "/api/command", body, cookie=cookie)[0] != 200
+        assert not port.calls
+        assert request(runtime, "/api/command", body, cookie=cookie, headers=headers)[0] == 200
+        assert port.calls[0][1]["uploads"][0].text == "A"*50000
+        file["name"] = "../test.txt"
+        assert request(runtime, "/api/command", body, cookie=cookie, headers=headers)[0] == 400
+        assert len(port.calls) == 1

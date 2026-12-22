@@ -1,5 +1,6 @@
 """有界单用户 HTTP 网关。建议由 FRP 在外层提供 HTTPS，不信任转发头。"""
 
+import base64
 from collections import OrderedDict
 from collections.abc import Callable
 from hashlib import sha256
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from deskpal.application.client import FIELDS
+from deskpal.conversation.uploads import MAX_COUNT, MAX_ONE, MAX_TOTAL, UploadError, validate
 from .access import AccessStore, Pairing
 
 ASSETS = Path(__file__).parent / "assets"
@@ -24,6 +26,32 @@ CHAT_ASSETS = Path(__file__).parents[1] / "presentation" / "assets"
 MAX_BODY = 65536
 COOKIE = "deskpal_mobile"
 Call = Callable[[str, dict[str, Any], Callable[[], bool]], dict[str, Any]]
+
+
+def _decode_uploads(values):
+    from deskpal.conversation.extract import prepare
+
+    if not isinstance(values, list) or not 1 <= len(values) <= MAX_COUNT:
+        raise UploadError("每项任务最多 4 个附件。")
+    result = []
+    total = 0
+    for entry in values:
+        if (not isinstance(entry, dict) or set(entry) != {"name", "data"}
+                or not isinstance(entry["name"], str) or len(entry["name"]) > 180
+                or not isinstance(entry["data"], str) or len(entry["data"]) > 4*((MAX_ONE+2)//3)):
+            raise UploadError("附件无效或单个文件超过 8 MiB。")
+        try:
+            content = base64.b64decode(entry["data"], validate=True)
+            entry["name"].encode()
+        except (ValueError, UnicodeError):
+            raise UploadError("附件数据无效，请重新选择。") from None
+        total += len(content)
+        if total > MAX_TOTAL:
+            raise UploadError("附件合计不得超过 12 MiB。")
+        result.append(prepare(entry["name"], content))
+    files = tuple(result)
+    validate(files)
+    return files
 
 
 def origin(value: str) -> str:
@@ -303,13 +331,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         expected = self.preflight(post=True)
         if expected is None:
+            # 已发出拒绝响应。Windows 关闭仍有未读请求体的连接时可能重置连接，
+            # 使手机收不到错误提示。只丢弃有界的小请求，不读取被拒绝的附件。
+            length = self.headers.get("Content-Length", "")
+            if length.isascii() and length.isdigit() and len(length) <= 5 and int(length) <= MAX_BODY:
+                try:
+                    self.connection.settimeout(0.2)
+                    self.rfile.read(int(length))
+                except OSError:
+                    pass
             return
         lengths = self.headers.get_all("Content-Length", [])
         try:
             if len(lengths) != 1 or not lengths[0].isdigit() or self.headers.get("Transfer-Encoding"):
                 raise ValueError("Invalid length")
             length = int(lengths[0])
-            if not 0 < length <= MAX_BODY or self.headers.get_content_type() != "application/json":
+            # 大请求仅限已配对设备的命令，读取正文前先校验凭据。
+            if length > MAX_BODY:
+                token = self.token()
+                csrf = self.headers.get("X-Deskpal-CSRF", "")
+                if (self.path != "/api/command" or not self.runtime.valid(token)
+                        or not csrf.isascii() or not secrets.compare_digest(csrf, self.runtime.csrf(token))):
+                    raise ValueError("Invalid upload session")
+            if not 0 < length <= MAX_BODY + 4 * (MAX_TOTAL // 3) + 12 or self.headers.get_content_type() != "application/json":
                 raise ValueError("Invalid body")
             raw = self.rfile.read(length)
             if len(raw) != length:
@@ -361,6 +405,16 @@ class Handler(BaseHTTPRequestHandler):
                 or operation not in FIELDS or not isinstance(args, dict) or set(args) - FIELDS[operation]):
             self.reply(400, {"error": "手机端不支持此操作。", "code": "Rejected"})
             return
+        files = args.pop("uploads", None)
+        if length > MAX_BODY and (not files or len(json.dumps(data, ensure_ascii=False).encode("utf-8", "replace")) > MAX_BODY):
+            self.reply(400, {"error": "消息过长，请拆分后发送。", "code": "Rejected"})
+            return
+        if files is not None:
+            try:
+                args["uploads"] = _decode_uploads(files)
+            except UploadError as exc:
+                self.reply(400, {"error": str(exc), "code": "Rejected"})
+                return
         try:
             result = self.runtime.call(operation, args, lambda: self.runtime.server is self.server and self.runtime.valid(token))
             if self.runtime.server is not self.server or not self.runtime.valid(token):

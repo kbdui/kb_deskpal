@@ -122,6 +122,7 @@ def test_schema_eight_upgrade_keeps_original_timeline_and_backup(tmp_path):
     repository.bind(task.id, conversation['id'], conversation['context_epoch'], command_id='original')
     # 撤下后续版本新增的结构，构造结构完整的版本8。
     with store.transaction() as db:
+        db.execute('DROP TABLE chat_upload')
         db.execute('DROP TABLE conversation_exchange')
         db.execute('ALTER TABLE attention DROP COLUMN repeat_hours')
         db.execute('UPDATE schema_version SET version=8')
@@ -130,13 +131,13 @@ def test_schema_eight_upgrade_keeps_original_timeline_and_backup(tmp_path):
     try:
         assert any(item['body'] == '升级前原文' for item in ConversationRepository(reopened).timeline(conversation['id'])['items'])
         with reopened.read_connection() as db:
-            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == 11
+            assert db.execute('SELECT version FROM schema_version').fetchone()[0] == 12
     finally:
         reopened.close()
     from deskpal.maintenance.archives import _schema
     db = sqlite3.connect(path)
     try:
-        assert _schema(db, 'workflow.sqlite3') == 11
+        assert _schema(db, 'workflow.sqlite3') == 12
     finally:
         db.close()
     backups = list(tmp_path.glob('workflow.sqlite3.schema-8-*.backup'))

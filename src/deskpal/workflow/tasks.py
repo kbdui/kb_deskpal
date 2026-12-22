@@ -441,6 +441,7 @@ class PersistentTaskManager:
         with self.store.transaction() as conn:
             now = utc_now().isoformat()
             conversations = tuple(row[0] for row in conn.execute("SELECT DISTINCT conversation_id FROM conversation_item WHERE task_id=?", (task_id,)))
+            conn.execute("DELETE FROM chat_upload WHERE task_id=?", (task_id,))
             conn.execute("UPDATE conversation_item SET body='',redacted_at=?,revision=revision+1 WHERE task_id=? AND redacted_at IS NULL", (now, task_id))
             conn.execute("UPDATE conversation_exchange SET body='',redacted_at=?,revision=revision+1 WHERE task_id=? AND redacted_at IS NULL", (now, task_id))
             conn.execute("DELETE FROM conversation_item_source WHERE item_id IN (SELECT id FROM conversation_item WHERE task_id=?)", (task_id,))

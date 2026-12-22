@@ -399,7 +399,7 @@ class ApplicationService:
                dependencies: tuple[Any, ...] = (), use_policy: str | None = None,
                conversation_id: str | None = None,
                expected_conversation_epoch: int | None = None,
-               expected_context_epoch: int | None = None, desktop_user: bool = False) -> Task:
+               expected_context_epoch: int | None = None, desktop_user: bool = False, uploads: tuple = ()) -> Task:
         self._ready()
         if not self.config.llm.ready:
             raise WorkflowBlocked("模型连接尚未配置，请在设置 → 模型连接中填写 DeepSeek API 密钥。")
@@ -411,6 +411,9 @@ class ApplicationService:
         if (conversation_id is None) != (expected_conversation_epoch is None):
             raise ValueError("Conversation identity and expected epoch must be supplied together")
 
+        if uploads and (conversation_id is None or resolved_policy != "cloud_allowed" or not self.config.llm.supported):
+            from deskpal.conversation.uploads import UploadError
+            raise UploadError("附件需要可用的 DeepSeek 连接并允许云端处理。")
         submission_command = str(uuid4()) if command_id is None else command_id
 
         def register(task: Task) -> None:
@@ -424,6 +427,9 @@ class ApplicationService:
                     self.journal.set_origin(task.id, "user", _DESKTOP_USER)
                 self._conversation_repository.bind(task.id, conversation_id,
                     expected_conversation_epoch, command_id=submission_command)
+                from deskpal.conversation.uploads import bind
+                with self.store.transaction() as db:
+                    bind(db, task.id, task.id + ":user_message", uploads, replay=receipt is not None)
                 return
             prior = self._humanization.turn(task.id)
             identity = conversation_id or "single:" + task.id
@@ -914,7 +920,7 @@ class ApplicationService:
         self._ready()
         return self.notification_policy.set(kind, paused, until_at, command_id)
 
-    def answer_task(self, task_id: str, content: str, command_id: str, *,
+    def answer_task(self, task_id: str, content: str, command_id: str, *, uploads: tuple = (),
                     conversation_id: str | None = None, expected_context_epoch: int | None = None,
                     expected_revision: int | None = None) -> dict[str, Any]:
         self._ready()
@@ -928,7 +934,12 @@ class ApplicationService:
                     link = conn.execute('SELECT conversation_id,epoch FROM turn_ref WHERE task_id=?', (task_id,)).fetchone()
                     if link is None or (link[0], link[1]) != (conversation_id, expected_context_epoch):
                         raise WorkflowBlocked('任务不属于当前会话，草稿已保留。')
+                from deskpal.conversation.uploads import bind, UploadError
+                if uploads and (not conversation_id or not self.config.llm.supported or
+                                self.tasks.task_use_policy(task_id) != "cloud_allowed"):
+                    raise UploadError("该任务不能向模型发送附件。")
                 if conn.execute("SELECT 1 FROM task_amendment WHERE command_id=?", (command_id,)).fetchone():
+                    bind(conn, task_id, "supplement:" + command_id, uploads, replay=True)
                     return self.journal.append_amendment(task_id, content, command_id)
                 task = self.tasks.get(task_id)
                 if task is None or task.status != TaskStatus.AWAITING_INPUT:
@@ -942,6 +953,7 @@ class ApplicationService:
                     question(conn, task_id, response)
                 receipt = self.journal.append_amendment(task_id, content, command_id)
                 supplement(conn, task_id, command_id, content)
+                bind(conn, task_id, "supplement:" + command_id, uploads)
                 snapshot = self.journal.get_plan(task_id)
                 if snapshot is None:
                     raise WorkflowBlocked("缺少可续办的上下文。")

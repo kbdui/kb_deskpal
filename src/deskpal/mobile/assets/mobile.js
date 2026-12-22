@@ -32,7 +32,7 @@ function pendingKey(){return "deskpal-pending:"+S.session.instance_id;}
 function draftKey(){return "deskpal-draft:"+S.session.instance_id+":"+S.id;}
 function id(){if(globalThis.crypto?.randomUUID)return crypto.randomUUID();const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);return Array.from(bytes,v=>v.toString(16).padStart(2,"0")).join("");}
 async function request(path, body){
-    const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),20000);
+    const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),body?.parameters?.uploads?90000:20000);
     try{
         const response=await fetch(path,{method:body?"POST":"GET",credentials:"same-origin",cache:"no-store",signal:controller.signal,
             headers:body?{"Content-Type":"application/json","X-Deskpal-CSRF":S.session?.csrf || ""}:{},body:body?JSON.stringify(body):undefined});
@@ -51,7 +51,7 @@ async function rpc(operation, parameters={}){
 }
 function errorMessage(error){if(error.code==="Stale")return;if(error.code==="Unauthorized"||error.status===401){login();return;}$("#connection").textContent=error.code?error.message:"连接已中断，正在等待重连。";if(!S.session){$("#login").hidden=false;notice("暂时无法连接电脑上的 Deskpal，请检查应用和网络。");}}
 function clearDetails(){ $("#detail").close();$("#detail-body").replaceChildren();$("#directory").hidden=true;$("#directory").replaceChildren();S.directorySignature=""; }
-function login(){replyTargets.clear();S.generation++;S.session=null;S.items=[];S.reviews={};S.loaded=false;clearDetails();$("#messages").replaceChildren();$("#input").value="";$("#app").hidden=true;$("#login").hidden=false;}
+function login(){setFiles([]);S.id="";S.pending=null;replyTargets.clear();S.generation++;S.session=null;S.items=[];S.reviews={};S.loaded=false;clearDetails();$("#messages").replaceChildren();$("#input").value="";$("#app").hidden=true;$("#login").hidden=false;}
 async function connect(){
     const generation=S.generation;
     try{
@@ -60,7 +60,7 @@ async function connect(){
         const previous=S.session?.instance_id || storage("deskpal-instance");
         if(previous && previous!==session.instance_id){
             replyTargets.clear();
-            S.generation++;S.items=[];S.reviews={};S.grants={};S.id="";S.pending=null;S.signature="";
+            setFiles([]);S.generation++;S.items=[];S.reviews={};S.grants={};S.id="";S.pending=null;S.signature="";
             clearDetails();$("#messages").replaceChildren();S.loaded=false;
             $("#input").value="";
             notice("后台已重新启动或切换角色，旧请求不会自动重发。请查看原会话确认结果。");
@@ -87,14 +87,14 @@ async function directory(more=false){
 async function selectConversation(identity){
     if(!identity)return;
     if(S.id && S.session)storage(draftKey(),$("#input").value);
-    S.id=identity;S.conversation=null;S.items=[];S.reviews={};S.grants={};S.epoch=null;S.privacy=null;S.older=null;S.loaded=false;S.target=null;S.targetChosen=false;S.signature="";S.generation++;
+    setFiles([]);S.id=identity;S.conversation=null;S.items=[];S.reviews={};S.grants={};S.epoch=null;S.privacy=null;S.older=null;S.loaded=false;S.target=null;S.targetChosen=false;S.signature="";S.generation++;
     $("#input").value=storage(draftKey()) || "";$("#input").disabled=true;$("#send").disabled=true;$("#directory").hidden=true;$("#messages").replaceChildren();
     await refresh(true);
 }
 function absorb(data, prepend=false){
     const reset=S.epoch!==null&&(S.epoch!==data.epoch || S.privacy!==data.privacy_epoch);
     const gap=S.loaded&&data.reset_required&&data.has_more&&data.items[0]?.sequence>(S.items.at(-1)?.sequence || 0)+1;
-    if(reset){replyTargets.delete(S.id);S.items=[];S.reviews={};S.grants={};S.older=null;S.loaded=false;S.target=null;S.signature="";$("#detail").close();$("#detail-body").replaceChildren();}
+    if(reset){setFiles([]);replyTargets.delete(S.id);S.items=[];S.reviews={};S.grants={};S.older=null;S.loaded=false;S.target=null;S.signature="";$("#detail").close();$("#detail-body").replaceChildren();}
     S.epoch=data.epoch;S.privacy=data.privacy_epoch;S.conversation=data.conversation;
     // 旧页可能读到了更新的总版本，但没有包含最新页正文；下一次强制补齐。
     S.timelineRevision=prepend?0:data.timeline_revision;
@@ -164,13 +164,14 @@ function taskCard(item){
         '<button data-detail="'+esc(item.task_id)+'">执行记录</button></div></article>';
 }
 function fileAttachments(item){
+    if(item.uploads?.length)return '<div class="chat-attachments">'+item.uploads.map(f=>'<div class="chat-attachment">附件 · '+esc(f.name)+' ('+Math.ceil(f.size/1024)+' KiB)</div>').join("")+'</div>';
     if(!item.attachments?.length)return "";
     return '<div class="chat-attachments">'+item.attachments.map(file=>'<div class="chat-attachment">'+
         '<span class="chat-attachment-name" title="'+esc(file.path)+'">'+esc(file.name)+'</span>'+
         '<button type="button" data-copy-file="'+esc(file.path)+'">复制相对路径</button></div>').join("")+'</div>';
 }
 function render(bottom=false){
-    const thread=$("#thread"),stick=thread.scrollHeight-thread.clientHeight-thread.scrollTop<100,top=thread.scrollTop;
+    const thread=$("#thread"),stick=thread.scrollHeight-thread.clientHeight-thread.scrollTop<1,top=thread.scrollTop;
     const html=S.items.filter(item=>!item.redacted_at).map(item=>{
         if(item.kind==="system_notice")return '<aside class="task"><h3>系统提示</h3><p>'+esc(item.body)+'</p>'+fileAttachments(item)+
             (item.has_execution_record?'<button data-detail="'+esc(item.task_id)+'">查看执行记录</button>':"")+'</aside>';
@@ -192,6 +193,7 @@ function render(bottom=false){
     let hint=$('#reply-hint');if(!hint){hint=document.createElement('p');hint.id='reply-hint';$('#target-row').append(hint);}
     hint.textContent=selection.stale?'原任务状态已变化，请重新选择发送目标。':target?'正在回答：'+(target.question || target.title):target===null&&available.length>1?'有多项待补充任务，请选择回答哪一项，或选择新话题。':'新话题';
     $("#input").placeholder=target?'补充你的回答，继续原任务。':"想到什么，就说给我听。";
+    $("#attach").disabled=!S.loaded||S.busy||!!S.pending||readingFiles||!!S.conversation?.archived_at;
     $("#input").disabled=!S.loaded;
     $("#send").disabled=!S.loaded||S.busy||!!S.pending||!!S.conversation?.archived_at||!!selection.stale||target===null&&available.length>1;
     $("#input").readOnly=!!S.conversation?.archived_at;
@@ -206,7 +208,9 @@ function showPending(){
 async function perform(operation,parameters){
     if(S.busy||S.pending)return;
     S.pending={operation,parameters:{...parameters,command_id:id()},instance_id:S.session.instance_id,conversation_id:S.id};
-    storage(pendingKey(),JSON.stringify(S.pending));await retry();
+    // 附件只留在当前页面内存，避免把文件内容写入浏览器存储。
+    if(!parameters.uploads)storage(pendingKey(),JSON.stringify(S.pending));
+    await retry();
 }
 async function retry(){
     if(!S.pending||S.busy)return;
@@ -223,6 +227,7 @@ async function retry(){
             if(selected?.target?.task_id===pending.parameters.task_id){selected.handled=pending.parameters.task_id+':'+pending.parameters.expected_revision;selected.target=null;selected.stale=false;}
         }
         if(["submit","task_append_requirement","task_answer"].includes(pending.operation)&&pending.conversation_id===S.id){
+            if(pending.parameters.uploads)setFiles([]);
             const sent=pending.parameters.request||pending.parameters.content;
             if($("#input").value===sent){$("#input").value="";storage(draftKey(),"");}
         }
@@ -243,14 +248,56 @@ $("#pair-form").addEventListener("submit",async event=>{
     try{await request("/api/pair",Object.fromEntries(new FormData(event.target)));event.target.elements.code.value="";await connect();}
     catch(error){notice(error.message);}finally{button.disabled=false;}
 });
+let files=[],readingFiles=false;
+function setFiles(next){
+    files=next;
+    const box=$("#selected-files");
+    box.hidden=!files.length;
+    box.replaceChildren(...files.map((file,i)=>{
+        const button=document.createElement("button");
+        button.type="button";button.textContent="×  "+file.name;
+        button.onclick=()=>{if(!S.pending&&!readingFiles)setFiles(files.filter((_,j)=>i!==j));};
+        return button;
+    }));
+    if(files.length)box.append("发送后，原图或提取的文字将交给 DeepSeek。");
+}
+$("#attach").onclick=()=>$("#file-picker").click();
+$("#file-picker").onchange=event=>{
+    const next=files.concat(Array.from(event.target.files));
+    event.target.value="";
+    if(S.pending||readingFiles)return;
+    if(next.length>4||next.some(f=>!f.size||f.size>8388608)||next.reduce((n,f)=>n+f.size,0)>12582912){
+        notice("最多 4 个非空文件，每个最多 8 MiB，合计最多 12 MiB。");return;
+    }
+    setFiles(next);
+};
+function readFile(file){
+    return new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onerror=reader.onabort=()=>reject(new Error("读取附件失败。"));
+        reader.onload=()=>resolve({name:file.name,data:reader.result.split(",")[1]});
+        reader.readAsDataURL(file);
+    });
+}
 $("#compose").addEventListener("submit",async event=>{
-    event.preventDefault();const text=$("#input").value;if(!text.trim()||!S.session||S.epoch===null)return;
+    event.preventDefault();
+    if(!S.session||S.epoch===null||readingFiles||S.busy||S.pending||!S.loaded||S.conversation?.archived_at)return;
+    const text=$("#input").value.trim()?$("#input").value:files.length?"请阅读并概括这些附件。":"";
+    if(!text)return;
     if(new TextEncoder().encode(text).length>60000){notice("消息过长，请拆分后发送。");return;}
     const {selection,available}=replyTarget(),target=selection.target;
     if(selection.stale||target===null&&available.length>1){notice('请先选择要回答的任务，或选择新话题。');return;}
     if(target&&new TextEncoder().encode(text).length>8192){notice("追加要求最多 8 KiB，请拆分后发送。");return;}
-    if(target)await perform('task_answer',{task_id:target.task_id,content:text,expected_revision:target.revision,conversation_id:S.id,expected_context_epoch:S.epoch});
-    else await perform("submit",{request:text,conversation_id:S.id,expected_conversation_epoch:S.epoch});
+    const extra={},batch=files,generation=S.generation;
+    if(batch.length){
+        readingFiles=true;
+        try{extra.uploads=await Promise.all(batch.map(readFile));}
+        catch(error){notice(error.message);return;}
+        finally{readingFiles=false;}
+        if(batch!==files||generation!==S.generation||S.pending||S.busy)return;
+    }
+    if(target)await perform('task_answer',{...extra,task_id:target.task_id,content:text,expected_revision:target.revision,conversation_id:S.id,expected_context_epoch:S.epoch});
+    else await perform("submit",{...extra,request:text,conversation_id:S.id,expected_conversation_epoch:S.epoch});
 });
 $("#input").addEventListener("compositionstart",()=>composing=true);
 $("#input").addEventListener("compositionend",()=>composing=false);

@@ -18,6 +18,7 @@ from deskpal.workflow.store import WorkflowStore, canonical
 from deskpal.response.failures import failure_reason
 from .projection import quiet_reflection_failure
 from .attachments import workspace_files
+from . import uploads
 from .models import ConversationRef, ConversationTurn
 from .runtime import ConversationConflict, MAX_HISTORY_BYTES, MAX_TURNS
 from .summary import validate_summary
@@ -351,6 +352,8 @@ class ConversationRepository:
             rows = conn.execute(f"SELECT i.*,t.status,t.revision AS task_revision,t.cancel_requested,{_SYSTEM_FAILURE} AS system_failure,CASE WHEN {_SYSTEM_FAILURE} THEN json_extract(t.result,'$.failure_code') END AS failure_code FROM (SELECT * FROM conversation_item UNION ALL SELECT * FROM conversation_exchange) i LEFT JOIN task t ON t.id=i.task_id WHERE i.conversation_id=? AND i.sequence{relation}? ORDER BY i.sequence {order} LIMIT ?",
                                 (identity, anchor, limit + 1)).fetchall()
             chosen = rows[:limit]
+            uploads_by_item = uploads.metadata(conn, [r["id"] for r in chosen
+                if r["kind"] == "user_message" and not r["redacted_at"]])
             items: list[dict[str, Any]] = []
             # Keep replies under the bridge's bounded result size even for
             # pathological histories. Full long text has an explicit detail path.
@@ -363,6 +366,8 @@ class ConversationRepository:
                     item["body"], item["has_execution_record"] = _failure_notice(conn, row["task_id"])
                     if item["body"]:
                         item["kind"] = "system_notice"
+                if item["id"] in uploads_by_item:
+                    item["uploads"] = uploads_by_item[item["id"]]
                 body = str(item["body"])
                 encoded = body.encode("utf-8")
                 budget = min(32768, remaining)
@@ -551,6 +556,7 @@ class ConversationRepository:
                     pending_tasks.append(task_id)
                 conn.execute("UPDATE task SET cancel_requested=1 WHERE id=? AND status NOT IN ('Completed','Failed','Cancelled')", (task_id,))
                 scrub(task_id)
+            conn.execute("DELETE FROM chat_upload WHERE task_id IN (SELECT task_id FROM turn_ref WHERE conversation_id=?)", (identity,))
             conn.execute("UPDATE conversation_item SET body='',redacted_at=?,revision=revision+1 WHERE conversation_id=? AND redacted_at IS NULL", (now, identity))
             conn.execute("UPDATE conversation_exchange SET body='',redacted_at=?,revision=revision+1 WHERE conversation_id=? AND redacted_at IS NULL", (now, identity))
             conn.execute("UPDATE desktop_reminder_inbox SET conversation_id=NULL WHERE conversation_id=?", (identity,))

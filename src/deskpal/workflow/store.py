@@ -22,8 +22,9 @@ from .schema_v6 import migrate_schema_5, validate as validate_schema_6
 from .schema_v7 import migrate_schema_6, validate as validate_schema_7
 from .schema_v8 import migrate_schema_7, validate as validate_schema_8
 from .schema_v9 import migrate_schema_8, validate as validate_schema_9
-from .schema_v11 import migrate_schema_10, validate as validate_schema_11
 from .schema_v10 import migrate_schema_9, validate as validate_schema_10
+from .schema_v11 import migrate_schema_10, validate as validate_schema_11
+from .schema_v12 import migrate_schema_11, validate as validate_schema_12
 
 
 def canonical(value: Any) -> str:
@@ -127,6 +128,8 @@ class WorkflowStore:
                     migrate_schema_9(conn)
                 if not exists or rows[0][0] <= 10:
                     migrate_schema_10(conn)
+                if not exists or rows[0][0] <= 11:
+                    migrate_schema_11(conn)
                 for statement in _PRESENTATION_INDEXES:
                     conn.execute(statement)
                 validate_schema_4(conn)
@@ -137,6 +140,7 @@ class WorkflowStore:
                 validate_schema_9(conn)
                 validate_schema_10(conn)
                 validate_schema_11(conn)
+                validate_schema_12(conn)
                 # A previous process cannot know whether a reserved request was
                 # sent. Its slot remains consumed and recovery never retries it.
                 conn.execute("UPDATE model_call_diagnostic SET finished_at=?,metadata=json_set(metadata,'$.error_code','interrupted') "

@@ -21,7 +21,7 @@ RowLayout {
         function onResult(kind,d) {
             if(kind==="record" && !hub.pet) { chatPage.records=true; chatPage.task=d.id }
             if(kind==="clear" || kind==="route" || (kind==="chat" && sessions.current!==d.id)) {
-                nameField.clear(); sessions.current=hub.chat.id||""; sessions.close(); manage.close(); chatPage.records=false; chatPage.expanded=false; chatPage.task=""
+                nameField.clear(); sessions.current=hub.chat.id||""; sessions.close(); contextMenu.close(); manage.close(); chatPage.records=false; chatPage.expanded=false; chatPage.task=""
             }
         }
     }
@@ -43,6 +43,14 @@ RowLayout {
                 font.pixelSize:hub.pet?16:19; font.bold:true; flat:true
                 Layout.maximumWidth:Math.max(120,chatPage.width-245)
                 onClicked:sessions.open()
+                ToolTip.visible:hovered && !sessions.visible && !contextMenu.visible
+                ToolTip.delay:800
+                ToolTip.text:"左键切换会话，右键管理会话"
+                MouseArea {
+                    anchors.fill:parent; acceptedButtons:Qt.RightButton
+                    onClicked:contextMenu.showFor(hub.chat.id, sessionBtn.text, !!hub.chat.sessionArchived)
+                }
+                Keys.onMenuPressed:contextMenu.showFor(hub.chat.id, text, !!hub.chat.sessionArchived)
                 Popup {
                     id:sessions
                     property string current:""
@@ -61,6 +69,10 @@ RowLayout {
                                 required property var modelData
                                 width:list.width; text:modelData.title; selected:modelData.id===hub.chat.id
                                 glyph:modelData.id===hub.chat.default?"\ue718":""
+                                MouseArea {
+                                    anchors.fill:parent; acceptedButtons:Qt.RightButton
+                                    onClicked:contextMenu.showFor(modelData.id,modelData.title,modelData.archived)
+                                }
                                 onClicked:{ sessions.close(); hub.send("session",{id:modelData.id}) }
                             }
                             footer:Button { text:"加载更多"; visible:!!hub.chat.moreSessions; height:visible?implicitHeight:0; onClicked:hub.send("more-sessions") }
@@ -70,7 +82,6 @@ RowLayout {
                     }
                 }
             }
-            ToolButton { visible:!!hub.chat.id && hub.chat.id!==hub.chat.default; objectName:"sessionManage"; text:"⋯"; Accessible.name:"管理会话"; onClicked:manage.showFor(true) }
             Item { Layout.fillWidth:true }
             Button { text:hub.pet?"展开":"执行记录"; onClicked:hub.pet?hub.send("expand-chat"):chatPage.records?chatPage.closeSide():hub.send("records") }
         }
@@ -83,10 +94,21 @@ RowLayout {
             boundsBehavior:Flickable.StopAtBounds
             property bool follow:true
             function bottom() { positionViewAtEnd(); follow=true }
-            onContentYChanged: if(moving || bar.pressed) follow=atYEnd || contentHeight+originY-contentY-height<60
-            onContentHeightChanged: if(follow && !moving) Qt.callLater(autoEnd)
+            // 向上滚动时先撤销已排队的跟随，避免可变行高的重新估算拉回底部。
+            WheelHandler {
+                target:null
+                blocking:false
+                acceptedDevices:PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel:event=>{
+                    if ((event.pixelDelta.y || event.angleDelta.y)>0) thread.follow=false
+                    event.accepted=false
+                }
+            }
+            onContentYChanged: if(moving || bar.pressed) follow=atYEnd
+            onMovementEnded:follow=atYEnd
+            onContentHeightChanged: if(follow && !moving && !bar.pressed) Qt.callLater(autoEnd)
             onHeightChanged:if(follow) Qt.callLater(autoEnd)
-            function autoEnd() { if(follow && !moving) positionViewAtEnd() }
+            function autoEnd() { if(follow && !moving && !bar.pressed) positionViewAtEnd() }
             ScrollBar.vertical:ScrollBar { id:bar }
             model:desktop.messages
             header: Row {
@@ -141,27 +163,46 @@ RowLayout {
         entries:hub.chat.records?.[chatPage.task]||[]
         onClosed:chatPage.closeSide()
     }
+    Menu {
+        id:contextMenu; objectName:"sessionContext"; popupType:Popup.Item
+        property string identity:""
+        property string titleText:""
+        property bool archived:false
+        function showFor(key,title,isArchived) {
+            if(!key)return
+            identity=key; titleText=title; archived=isArchived; popup()
+        }
+        MenuItem { text:"重命名"; enabled:contextMenu.identity!==hub.chat.default
+            onTriggered:manage.showFor(true,contextMenu.identity,contextMenu.titleText) }
+        MenuItem { text:contextMenu.archived?"恢复":"归档"; enabled:contextMenu.identity!==hub.chat.default
+            onTriggered:{sessions.close();hub.send("archive-session",{id:contextMenu.identity,archived:!contextMenu.archived})} }
+        MenuSeparator {}
+        MenuItem { text:"删除"; enabled:contextMenu.identity!==hub.chat.default
+            onTriggered:{
+                let id=contextMenu.identity
+                sessions.close()
+                hub.confirm("删除会话","「"+contextMenu.titleText+"」的聊天记录和附件将无法恢复。",()=>hub.send("delete-session",{id}))
+            }
+        }
+        MenuItem { text:"新建专项会话"; onTriggered:manage.showFor(false) }
+    }
     Dialog {
         id:manage; objectName:"sessionDialog"; parent:Overlay.overlay; anchors.centerIn:parent; modal:true
         width:Math.min(420,hub.width-30)
         property bool updating:false
         property string identity:""
-        function showFor(existing) {
-            sessions.close(); updating=existing; identity=hub.chat.id||""
-            nameField.text=existing?hub.chat.title:""; open(); nameField.forceActiveFocus()
+        property string original:""
+        function showFor(existing,key="",label="") {
+            sessions.close(); updating=existing; identity=key; original=label
+            nameField.text=label; open(); nameField.forceActiveFocus()
         }
-        title:updating?"管理专项会话":"新建专项会话"
+        title:updating?"重命名会话":"新建专项会话"
         ColumnLayout {
             width:parent.width; spacing:Theme.gap
             TextField { id:nameField; objectName:"sessionName"; Layout.fillWidth:true; placeholderText:"会话名称"; maximumLength:120; onAccepted:if(save.enabled)save.click() }
             RowLayout {
-                Button { visible:manage.updating; flat:true; text:"删除"; onClicked:{
-                    let id=manage.identity; manage.close()
-                    hub.confirm("删除会话","「"+hub.chat.title+"」的聊天记录将无法恢复。",()=>hub.send("delete-session",{id}))
-                } }
-                Button { visible:manage.updating; text:hub.chat.sessionArchived?"恢复":"归档"; onClicked:{manage.close();hub.send("archive-session",{id:manage.identity,archived:!hub.chat.sessionArchived})} }
                 Item { Layout.fillWidth:true }
-                Button { id:save; highlighted:true; enabled:!!nameField.text.trim() && (!manage.updating || nameField.text!==hub.chat.title); text:manage.updating?"保存名称":"开始聊天"; onClicked:{manage.close();hub.send(manage.updating?"rename":"new-session",{id:manage.identity,title:nameField.text})} }
+                Button { id:save; highlighted:true; enabled:!!nameField.text.trim() && (!manage.updating || nameField.text!==manage.original); text:manage.updating?"保存名称":"开始聊天"; onClicked:{manage.close();hub.send(manage.updating?"rename":"new-session",{id:manage.identity,title:nameField.text})} }
             }
         }
     }

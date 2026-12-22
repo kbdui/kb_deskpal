@@ -84,7 +84,13 @@ class DesktopFacade:
         if not isinstance(operation, str) or not isinstance(parameters, Mapping):
             raise ValueError("Invalid desktop request")
         # Round trip also rejects NaN and copies every incoming mutable container.
+        parameters = dict(parameters)
+        files = parameters.pop("uploads", ()) if operation in {"desktop_submit", "submit", "task_answer"} else ()
         args: dict[str, Any] = json.loads(json.dumps(json_value(parameters), allow_nan=False))
+        if files:
+            from deskpal.conversation.uploads import validate
+            validate(files)
+            args["uploads"] = files
         with self._memory_lock if operation in {"memory", "memories"} else nullcontext():
             return self._respond(operation, args)
 
@@ -240,7 +246,7 @@ class DesktopFacade:
             return app.review_task(**args)
         if operation in {"submit", "desktop_submit"}:
             self._command(args)
-            if set(args) - {"request", "command_id", "use_policy", "conversation_id", "expected_conversation_epoch", "expected_context_epoch"}:
+            if set(args) - {"request", "uploads", "command_id", "use_policy", "conversation_id", "expected_conversation_epoch", "expected_context_epoch"}:
                 raise ValueError("Unsupported submission parameter")
             task = app.submit(**args, desktop_user=operation == "desktop_submit")
             return {**self._receipt(task), **app._conversation_repository.submission(task.id)}

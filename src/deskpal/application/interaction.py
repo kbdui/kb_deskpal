@@ -57,11 +57,19 @@ class InteractionCoordinator:
         # 出站边界：旧来源仍有限制，新业务不再询问五类云端许可。
         self.allow_restricted = not cloud
         evaluator = getattr(memory, "evaluation_provider", None)
-        self.gateway = ModelCallGateway(provider, reserve=persistence.reserve_call,
+        self.gateway = ModelCallGateway(provider, reserve=persistence.reserve_call, attachments=self._attachments,
             finish=persistence.finish_call, diagnose=persistence.diagnose_call,
             providers={"memory_evaluation": evaluator} if evaluator is not None else {})
         self._lock = RLock()
         self._prepared: OrderedDict[str, PreparedTurn] = OrderedDict()
+
+    def _attachments(self, task_id: str) -> tuple[str, tuple[tuple[str, bytes], ...]]:
+        from deskpal.conversation.uploads import planning_files
+        with self.persistence.store.read_connection() as db:
+            self.persistence.store.check_privacy(db, task_id)
+            if db.execute("SELECT use_policy FROM task WHERE id=?", (task_id,)).fetchone()[0] != "cloud_allowed":
+                return "", ()
+            return planning_files(db, task_id)
 
     def source_policy(self, task_id: str) -> str:
         return self.tasks.task_use_policy(task_id)

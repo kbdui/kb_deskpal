@@ -60,6 +60,20 @@ ColumnLayout {
     }
     Caption { visible:!!text; text:msg.row.state||""; muted:true }
     Repeater {
+        model:msg.row.uploads||[]
+        RowLayout {
+            id:fileRow
+            required property var modelData
+            Layout.fillWidth:true
+            function invoke(action){hub.send(action,{item:msg.row.id,file:modelData.id})}
+            Label { Layout.fillWidth:true; elide:Text.ElideMiddle; horizontalAlignment:Text.AlignRight; textFormat:Text.PlainText
+                text:modelData.name+" · "+Math.ceil(modelData.size/1024)+" KiB"; color:Theme.ink }
+            Button { visible:!!modelData.id; flat:true; text:"预览"; onClicked:fileRow.invoke("upload-view") }
+            Button { visible:!!modelData.id && !hub.chat.sessionArchived; flat:true; text:"再用"; onClicked:fileRow.invoke("upload-reuse") }
+            Button { visible:!!modelData.id; flat:true; text:"另存"; onClicked:fileRow.invoke("upload-save") }
+        }
+    }
+    Repeater {
         model:msg.row.attachments||[]
         RowLayout {
             required property var modelData

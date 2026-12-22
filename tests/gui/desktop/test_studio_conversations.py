@@ -1,7 +1,7 @@
 """桌面 QML 聊天、选词、任务与两窗口之间的真实信号。"""
 
 import pytest
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 
 from deskpal.gui.preferences import GuiPreferences
 from deskpal.gui.studio_surface import StudioSurface
@@ -32,6 +32,12 @@ def test_conversation_groups_and_modal_cover_the_window(qtbot, mode):
             chat.update(archived=archived, sessions=[daily, old] if archived else [daily, project])
             populate(widget, **chat)
 
+    def open_menu():
+        button = named(widget, "sessionMenu")
+        point = button.mapToScene(button.boundingRect().center()).toPoint()
+        qtbot.mouseClick(widget.view, Qt.RightButton, pos=point)
+        qtbot.waitUntil(lambda: named(widget,"sessionContext").property("visible"), timeout=1200)
+
     widget.port.attached.connect(attached)
     widget.port.action.connect(action)
     widget.resize(950 if mode=="main" else 410,650)
@@ -49,15 +55,19 @@ def test_conversation_groups_and_modal_cover_the_window(qtbot, mode):
         assert dialog.property("modal") and dialog.property("width")<widget.width()
         assert named(widget,"sessionName").property("text")==""
         dialog.close()
-        named(widget,"sessionManage").click()
+        qtbot.waitUntil(lambda: not dialog.property("visible") and not named(widget,"confirmation").property("visible"))
+        open_menu()
         click(qtbot,widget,"删除")
         assert not any(name=="delete-session" for name,_ in commands)
         named(widget,"confirmation").reject()
-        named(widget,"sessionManage").click()
+        qtbot.waitUntil(lambda: not named(widget,"confirmation").property("visible"))
+        open_menu()
+        click(qtbot, widget, "重命名")
         named(widget,"sessionName").setProperty("text","新研究名称")
         click(qtbot,widget,"保存名称")
         assert ("rename", {"id":"research","title":"新研究名称"}) in commands
-        named(widget,"sessionManage").click()
+        qtbot.waitUntil(lambda: not dialog.property("visible") and not named(widget,"confirmation").property("visible"))
+        open_menu()
         click(qtbot,widget,"删除")
         named(widget,"confirmation").accept()
         assert ("delete-session", {"id":"research"}) in commands
@@ -200,3 +210,82 @@ def test_fast_composition_and_late_receipts(qtbot, tmp_path):
         main._allow_close=True
         pet.close()
         main.close()
+
+
+def test_slow_scroll_releases_bottom_even_when_next_row_arrives(qtbot):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    window = StudioSurface()
+    qtbot.addWidget(window)
+    rows = [dict(id=str(i), kind="user_message", body="研究记录 "*16) for i in range(28)]
+
+    def show_chat():
+        window.port.publish("init", dict(mode="main", lifecycle="Ready", prefs={}))
+        populate(window, id="research", items=rows)
+
+    window.port.attached.connect(show_chat)
+    window.resize(860, 640)
+    window.show()
+    window.load_studio()
+    try:
+        thread = named(window, "timeline")
+        qtbot.waitUntil(lambda: thread.property("contentHeight") > 1200 and thread.property("atYEnd") is True)
+        point = thread.mapToScene(thread.boundingRect().center())
+        event = QWheelEvent(point, window.view.mapToGlobal(point.toPoint()), QPoint(0, 12),
+                            QPoint(0, 12), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
+        QApplication.sendEvent(window.view, event)
+        qtbot.waitUntil(lambda: not thread.property("atYEnd") and not thread.property("moving"))
+        assert not thread.property("follow")
+        rows.append(dict(id="new", kind="user_message", body="更新"))
+        populate(window, id="research", items=rows)
+        qtbot.wait(120)
+        assert not thread.property("atYEnd") and not thread.property("follow")
+    finally:
+        window.release_studio()
+
+
+def test_dropped_file_can_be_sent_alone_and_recovered(qtbot, tmp_path):
+    from PySide6.QtCore import QUrl
+
+    bridge = FakeBridge()
+    bridge.set_state("Ready")
+    window = StudioWindow(bridge, GuiPreferences(QSettings(str(tmp_path/"prefs.ini"), QSettings.IniFormat)))
+    qtbot.addWidget(window)
+    c = window.chat_coordinator
+    c.timer.stop()
+    c.conversations = {"daily":dict(id="daily", title="日常", context_epoch=1)}
+    c.default_id = "daily"
+    c.model_ready = True
+    c.conversations_changed.emit()
+    window.show()
+    try:
+        qtbot.waitUntil(lambda: window.attached and window.identity == "daily")
+        file = tmp_path / "notes.md"
+        file.write_bytes(b"first")
+        window._action("upload-drop", {"urls":[QUrl.fromLocalFile(str(file)).toString()]})
+        qtbot.waitUntil(lambda: "notes.md" in visible_text(window))
+        click(qtbot, window, "notes.md")
+        preview = named(window, "uploadPreview")
+        qtbot.waitUntil(lambda: preview.property("visible") and "first" in visible_text(window))
+        preview.close()
+        qtbot.waitUntil(lambda: not preview.property("visible"))
+        file.write_bytes(b"edited")
+        click(qtbot, window, "发送")
+        command = next(iter(c.submissions))
+        assert c.submissions[command]["parameters"]["uploads"][0].content == b"first"
+        assert not c.uploads.files
+        c._submitted(command, {"accepted":False})
+        assert c.uploads.files["daily"][0].content == b"first"
+        assert not c.draft("daily").text
+        c.timelines["daily"] = [dict(id="u", kind="user_message", body="look",
+                                     uploads=[dict(id="f", name="notes.md", size=5)])]
+        c.timeline_changed.emit("daily")
+        click(qtbot, window, "再用")
+        ticket = next(iter(window._upload_reads))
+        bridge.image_reply.emit(dict(request_id=ticket, upload=c.uploads.files["daily"][0]))
+        assert len(c.uploads.files["daily"]) == 2
+    finally:
+        window._allow_close = True
+        window.close()
