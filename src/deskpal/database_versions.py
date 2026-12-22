@@ -10,7 +10,7 @@ PLUGIN_DATABASES = ('plugin_qq.sqlite3',)
 # 各库独立演进。工作流的版本范围由 workflow.migrations 中已登记的步骤决定。
 MEMORY_VERSION = 4
 SCHEDULING_VERSION = 1
-COMPANION_VERSION = 4
+COMPANION_VERSION = 5
 QQ_VERSION = 3
 SCHEDULING_TABLES = frozenset({'calendar', 'timers', 'events', 'scheduling_identity'})
 USER_VERSIONS = {

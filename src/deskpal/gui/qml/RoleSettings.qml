@@ -90,7 +90,16 @@ ColumnLayout {
     }
     Panel {
         Caption { text:"当前情绪"; font.bold:true }
-        Caption { text:role.snapshot.current_emotion?.description_intensity||"目前没有需要保留的情绪状态。" }
+        Caption { visible:!(role.snapshot.emotion_events||[]).length; muted:true; text:"目前没有需要保留的情绪状态。" }
+        Repeater {
+            model:role.snapshot.emotion_events||[]
+            ColumnLayout {
+                required property var modelData
+                Layout.fillWidth:true
+                Caption { text:modelData.description_intensity }
+                Caption { muted:true; text:[modelData.reason_sources,modelData.time_scope].filter(Boolean).join(" · ") }
+            }
+        }
     }
     Dialog {
         id:manager; objectName:"manageRole"; parent:Overlay.overlay; anchors.centerIn:parent; modal:true; title:"管理角色"

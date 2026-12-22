@@ -40,7 +40,7 @@ def initial() -> dict[str, Any]:
     return {"revision": 1, "reset_epoch": 0,
             "card": {"id": uuid4().hex, "revision": 1, "text": DEFAULT_CARD,
                      "use_policy": "cloud_allowed", "origin": "default"},
-            "habits": [], "emotion": None, "user_understanding": [], "interaction_approach": []}
+            "habits": [], "emotions": [], "user_understanding": [], "interaction_approach": []}
 
 
 def _legacy(connection: sqlite3.Connection, version: int) -> dict[str, Any]:
@@ -86,10 +86,21 @@ class RoleRepository:
             if self.connection.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
                 raise ValueError("invalid character database")
             version = self.connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, VERSION):
+            if version not in (0, 1, 2, 3, 4, VERSION):
                 raise ValueError("unsupported character database")
             with self.transaction():
-                if version != VERSION:
+                if version == 4:
+                    validate_schema(self.connection, 4)
+                    self.connection.execute("ALTER TABLE current_emotion RENAME TO v4_emotion")
+                    self.connection.execute(next(s for s in SCHEMA if s.startswith("CREATE TABLE current_emotion(")))
+                    self.connection.execute("""INSERT INTO current_emotion
+                        SELECT slot,lower(hex(randomblob(16))),description_intensity,reason_sources,time_scope,
+                        uncertainty,source,expires_at,use_policy FROM v4_emotion""")
+                    self.connection.execute("DROP TABLE v4_emotion")
+                    validate_schema(self.connection)
+                    self.load()
+                    self.connection.execute(f"PRAGMA user_version={VERSION}")
+                elif version != VERSION:
                     tables = {r[0] for r in self.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     if version == 0 and tables:
                         raise ValueError("unrelated database")
@@ -98,6 +109,8 @@ class RoleRepository:
                         if row is None or len(row[0].encode("utf-8")) > 262144:
                             raise ValueError("invalid legacy role aggregate")
                         state = decode(row[0])
+                        emotion = state.pop("emotion")
+                        state["emotions"] = [dict(emotion, id=uuid4().hex)] if emotion is not None else []
                     else:
                         state = initial() if version == 0 else _legacy(self.connection, version)
                     self._validate_state(state)
@@ -160,7 +173,7 @@ class RoleRepository:
             raise CompanionStorageError("companion_state_invalid")
         state: dict[str, Any] = {"revision": meta[0], "reset_epoch": meta[1],
                  "card": dict(zip(("id", "revision", "text", "use_policy", "origin"), card_row)),
-                 "habits": [], "emotion": None, "user_understanding": [], "interaction_approach": []}
+                 "habits": [], "emotions": [], "user_understanding": [], "interaction_approach": []}
         fields = ("id", "content", "reason", "nature", "scope", "created_at", "expires_at", "use_policy", "source", "extras")
         for row in db.execute("SELECT layer,id,content,reason,nature,scope,created_at,expires_at,use_policy,source,extras FROM role_record ORDER BY layer,sort_order,id LIMIT 193"):
             record = dict(zip(fields, row[1:]))
@@ -170,10 +183,12 @@ class RoleRepository:
                 raise ValueError("Conflicting role metadata")
             record.update(extras)
             state[row[0]].append(record)
-        emotion = db.execute("SELECT description_intensity,reason_sources,time_scope,uncertainty,source,expires_at,use_policy FROM current_emotion WHERE slot=1").fetchone()
-        if emotion:
-            state["emotion"] = dict(zip(("description_intensity", "reason_sources", "time_scope", "uncertainty", "source", "expires_at", "use_policy"), emotion))
-            state["emotion"]["source"] = decode(state["emotion"]["source"])
+        for row in db.execute("""SELECT event_id,description_intensity,reason_sources,time_scope,
+                uncertainty,source,expires_at,use_policy FROM current_emotion ORDER BY slot"""):
+            entry = dict(zip(("id", "description_intensity", "reason_sources", "time_scope", "uncertainty",
+                              "source", "expires_at", "use_policy"), row))
+            entry["source"] = decode(entry["source"])
+            state["emotions"].append(entry)
         self._validate_state(state)
         return state
 
@@ -195,12 +210,12 @@ class RoleRepository:
             db.execute("DELETE FROM role_record WHERE id NOT IN (" + ",".join("?" for _ in ids) + ")", ids)
         else:
             db.execute("DELETE FROM role_record")
-        emotion = state["emotion"]
-        if emotion is None:
-            db.execute("DELETE FROM current_emotion")
-        else:
-            db.execute("INSERT INTO current_emotion VALUES(1,?,?,?,?,?,?,?) ON CONFLICT(slot) DO UPDATE SET description_intensity=excluded.description_intensity,reason_sources=excluded.reason_sources,time_scope=excluded.time_scope,uncertainty=excluded.uncertainty,source=excluded.source,expires_at=excluded.expires_at,use_policy=excluded.use_policy",
-                (emotion["description_intensity"], emotion["reason_sources"], emotion["time_scope"], emotion["uncertainty"], encode(emotion["source"]), emotion["expires_at"], emotion["use_policy"]))
+        db.execute("DELETE FROM current_emotion")
+        for position, event in enumerate(state["emotions"], 1):
+            db.execute("INSERT INTO current_emotion VALUES(?,?,?,?,?,?,?,?,?)",
+                       (position, event["id"], event["description_intensity"], event["reason_sources"],
+                        event["time_scope"], event["uncertainty"], encode(event["source"]),
+                        event["expires_at"], event["use_policy"]))
 
     def close(self) -> None:
         self.connection.close()

@@ -185,8 +185,7 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
         source_refs = [ref for item in selected for ref in learning.store.refs(item.id)]
         if batch is not None:
             source_refs.extend(batch['sources'])
-        emotion = payload['role'].get('current_emotion')
-        if emotion:
+        for emotion in payload['role'].get('emotion_events', []):
             source_refs.extend(emotion['source'].get('refs', []))
     for ref in source_refs[:64]:
         if ref['kind'] == 'work_event' and ref.get('available', True):

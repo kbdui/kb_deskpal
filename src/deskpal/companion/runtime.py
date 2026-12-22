@@ -16,6 +16,7 @@ from .errors import (CompanionClosedError as CompanionClosedError, CompanionErro
                      CompanionRevisionConflict as CompanionRevisionConflict,
                      CompanionStorageError as CompanionStorageError,
                      CompanionValidationError as CompanionValidationError)
+from . import emotions
 from .identity import CATEGORIES, RELATIONAL, category, grouped
 from .repository import RoleRepository, encode, initial
 
@@ -80,10 +81,12 @@ class CompanionRuntime:
         if (any(category(row) not in CATEGORIES for row in value['habits'])
                 or sum(category(row) == 'self_model' for row in value['habits']) > 1):
             raise CompanionStorageError('companion_state_invalid')
-        emotion = value["emotion"]
-        if emotion is not None:
-            if not isinstance(emotion, dict) or set(emotion) != {"description_intensity", "reason_sources", "time_scope", "uncertainty", "source", "expires_at", "use_policy"}:
+        if not isinstance(value['emotions'], list) or len(value['emotions']) > 4:
+            raise CompanionStorageError("companion_state_invalid")
+        for emotion in value['emotions']:
+            if not isinstance(emotion, dict) or set(emotion) != {"id", "description_intensity", "reason_sources", "time_scope", "uncertainty", "source", "expires_at", "use_policy"}:
                 raise CompanionStorageError("companion_state_invalid")
+            _text(emotion["id"], 64)
             for field in ("description_intensity", "reason_sources", "time_scope", "uncertainty"):
                 _text(emotion[field], 2048)
 
@@ -105,7 +108,8 @@ class CompanionRuntime:
             value = self._load()
             return {"schema_version": 2, "revision": value["revision"], "reset_epoch": value["reset_epoch"],
                     "character_card": deepcopy(value["card"]), "habits": deepcopy(value["habits"]),
-                    "current_emotion": deepcopy(value["emotion"]),
+                    "current_emotion": deepcopy(next(iter(value["emotions"]), None)),
+                    "emotion_events": emotions.active(value['emotions'], self._clock(), True),
                     "user_understanding": deepcopy(value["user_understanding"]),
                     "interaction_approach": deepcopy(value["interaction_approach"]),
                     **grouped(deepcopy(value["habits"])), "learning_status": "model_feedback"}
@@ -130,30 +134,14 @@ class CompanionRuntime:
             def rows(layer: str) -> list[dict[str, Any]]:
                 return [deepcopy(row) for row in state[layer] if active(row) and
                         (allow_restricted or row["use_policy"] == "cloud_allowed")]
-            emotion = state["emotion"]
-            if emotion is not None and ((emotion.get("expires_at") is not None and emotion["expires_at"] <= now)
-                    or (not allow_restricted and emotion["use_policy"] == "local_only")):
-                emotion = None
-            if emotion is not None:
-                emotion = deepcopy(emotion)
-                # 时间只减弱影响，不改写事件含义，不把担忧事项当作已经解决。
-                timing = emotion['source']
-                since = timing.get('emotion_updated_at', 0.0)
-                half_life = timing.get('emotion_half_life_seconds', 21600.0)
-                if (type(since) not in (int, float) or not math.isfinite(since)
-                        or type(half_life) not in (int, float) or not math.isfinite(half_life)
-                        or not 900 <= half_life <= 604800):
-                    raise CompanionStorageError('companion_emotion_timing_invalid')
-                emotion['influence_weight'] = 2.0 ** (-min(1074.0, max(0.0, now - since) / half_life))
-                expiry = emotion.get('expires_at')
-                if expiry is not None and expiry > since:
-                    emotion['influence_weight'] *= min(1.0, max(0.0, (expiry - now) / (expiry - since)))
-                emotion['elapsed_seconds'] = max(0.0, now - since)
+            events = emotions.active(state["emotions"], now, allow_restricted)
             result = {"role_id": card["id"], "revision": state["revision"],
                       "character_card": card, "learned_habits": rows("habits"),
-                      "current_emotion": deepcopy(emotion), "user_understanding": rows("user_understanding"),
+                      "current_emotion": next(iter(events), None), "emotion_events": events, "user_understanding": rows("user_understanding"),
                       "interaction_approach": rows("interaction_approach"),
                       "expression_adjustment": "由模型结合上述各层及当前明确要求形成；不另存派生模式。"}
+            while len(events) > 1 and len(encode(result).encode("utf-8")) > 32768:
+                events.pop()
             if len(encode(result).encode("utf-8")) > 32768:
                 raise CompanionValidationError("角色上下文过大，需要先整理已有要求。")
             return result
@@ -190,7 +178,7 @@ class CompanionRuntime:
                 target = parameters.get("target")
                 if target not in ("affect", "persona", "all"):
                     raise CompanionValidationError("companion_reset_target_invalid")
-                state["emotion"] = None
+                state["emotions"] = []
                 if target in ("persona", "all"):
                     replacement = initial()["card"]
                     replacement.update(id=state["card"]["id"], revision=state["card"]["revision"] + 1)
@@ -290,8 +278,7 @@ class CompanionRuntime:
                 changed = changed or kept != state[key]
                 state[key] = kept
             records = [*state['habits'], *state['user_understanding'], *state['interaction_approach']]
-            if state['emotion']:
-                records.append(state['emotion'])
+            records.extend(state['emotions'])
             for record in records:
                 for ref in record['source'].get('refs', []):
                     if ref.get('kind') == 'dialogue_turn' and ref.get('conversation_id') == conversation_id and ref.get('available', True):
@@ -347,7 +334,7 @@ class CompanionRuntime:
                 expiry = emotion['expires_at']
                 if expiry is not None and not self._clock() < expiry <= 1e12:
                     raise CompanionValidationError('companion_expiry_invalid')
-                state['emotion'] = {key: _text(emotion[key], 2048) for key in
+                event = {key: _text(emotion[key], 2048) for key in
                     ('description_intensity', 'reason_sources', 'time_scope', 'uncertainty')}
                 half_life = emotion.get('half_life_seconds', 21600.0)
                 if (type(half_life) not in (int, float) or not math.isfinite(half_life)
@@ -356,9 +343,16 @@ class CompanionRuntime:
                 learned_at = source.get('learning_at', self._clock())
                 if type(learned_at) not in (int, float) or not math.isfinite(learned_at) or not 0 <= learned_at <= 1e12:
                     raise CompanionValidationError('companion_emotion_timing_invalid')
-                state['emotion'].update(source=dict(source, refs=emotion['host_refs'],
+                identity = emotion.get('id')
+                if identity is not None and not any(e['id'] == identity for e in state['emotions']):
+                    raise CompanionRevisionConflict('emotion_missing')
+                event.update(id=identity or uuid4().hex, source=dict(source, refs=emotion['host_refs'],
                     emotion_updated_at=min(learned_at, self._clock()), emotion_half_life_seconds=half_life),
                     expires_at=expiry, use_policy=use_policy)
+                if emotion.get('resolved'):
+                    state['emotions'] = [e for e in state['emotions'] if e['id'] != identity]
+                else:
+                    state['emotions'] = emotions.put(state['emotions'], event, self._clock())
             self._validate(state)
             state['revision'] += 1
             self._repository.save(state)
@@ -377,7 +371,7 @@ class CompanionRuntime:
     def reset_for_privacy(self) -> None:
         with self._lock, self._repository.transaction():
             state = self._load()
-            state["emotion"] = None
+            state["emotions"] = []
             state["user_understanding"], state["interaction_approach"] = [], []
             state["reset_epoch"] += 1
             state["revision"] += 1

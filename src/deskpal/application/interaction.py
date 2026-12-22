@@ -233,6 +233,9 @@ class InteractionCoordinator:
         if not identity.startswith('single:') and self.conversations.context_epoch(identity) != epoch:
             raise WorkflowBlocked('Conversation cleared while paused')
         role = self._role(identity, epoch, task_id)
+        previous = next((item['data'] for item in saved['items'] if item.get('kind') == 'role_context'), {})
+        if previous.get('role_id') != role['role_id'] or previous.get('character_card') != role['character_card']:
+            raise WorkflowBlocked('角色身份或角色卡已改变，需要重新核对。')
         items = tuple({**dict(item), 'data': role} if item.get('kind') == 'role_context' else item for item in saved['items'])
         extra: set[tuple[str, str, int]] = set()
         if not identity.startswith('single:'):
@@ -312,8 +315,7 @@ class InteractionCoordinator:
             # 本地模型可理解旧受限资料，但派生理解不能因此扩大外发范围。
             role_sources = [role["character_card"], *role["learned_habits"],
                             *role["user_understanding"], *role["interaction_approach"]]
-            if role.get("current_emotion") is not None:
-                role_sources.append(role["current_emotion"])
+            role_sources.extend(role.get("emotion_events", []))
             if (any(row.get("use_policy") == "local_only" for row in role_sources)
                     or any(row.get("source_ref", {}).get("use_policy") == "local_only" for row in history)):
                 use_policy = "local_only"

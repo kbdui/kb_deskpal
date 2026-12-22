@@ -52,6 +52,7 @@ def old_workflow(path, *, populated=True):
 
 def role_state():
     state = initial()
+    state.pop('emotions')
     state.update(revision=7, reset_epoch=2)
     state['card'].update(text='来自海边的角色', revision=4, origin='user', use_policy='local_only')
     for index, layer in enumerate(('habits', 'user_understanding', 'interaction_approach')):
@@ -166,9 +167,12 @@ def test_role_upgrade_preserves_all_layers_sources_and_receipts(tmp_path):
     for _ in range(2):
         runtime = CompanionRuntime(path)
         try:
-            assert runtime._repository.load() == state
+            upgraded = runtime._repository.load()
+            entry, = upgraded.pop('emotions')
+            assert entry.pop('id')
+            assert dict(upgraded, emotion=entry) == state
             db = runtime._repository.connection
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 4
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 5
             assert db.execute("SELECT name FROM sqlite_master WHERE name='role_state'").fetchone() is None
             assert db.execute('SELECT * FROM role_receipt').fetchall() == [('original-command', 'original-fingerprint')]
             assert db.execute('SELECT source_task,source_conversation FROM role_record').fetchall() == [('source-task', 'source-conversation')] * 3
@@ -203,6 +207,7 @@ def test_role_partial_update_and_failed_save_are_atomic(tmp_path):
     runtime = CompanionRuntime(path)
     try:
         repo = runtime._repository
+        state = repo.load()
         edited = deepcopy(state)
         edited['user_understanding'] = []
         edited['habits'][0]['reason'] = '修订后的理由'
@@ -274,7 +279,10 @@ def test_old_archive_inspection_is_readonly_and_restored_stores_upgrade(tmp_path
     workflow = WorkflowStore(restored / 'workflow.sqlite3')
     role = CompanionRuntime(restored / 'companion.sqlite3')
     try:
-        assert role._repository.load() == expected_role
+        upgraded = role._repository.load()
+        entry, = upgraded.pop('emotions')
+        assert entry.pop('id')
+        assert dict(upgraded, emotion=entry) == expected_role
         with workflow.read_connection() as db:
             for name, rows in expected_workflow.items():
                 columns = ','.join(FIELDS[name])

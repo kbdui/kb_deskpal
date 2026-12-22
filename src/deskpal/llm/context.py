@@ -42,10 +42,12 @@ def role_view(role: Mapping[str, Any]) -> dict[str, Any]:
         else:
             legacy.append(view)
     result['learned_habits'] = legacy
-    emotion = role.get('current_emotion')
-    result['current_emotion'] = ({k: emotion[k] for k in (
-        'description_intensity', 'reason_sources', 'time_scope', 'uncertainty', 'influence_weight') if k in emotion}
-        if isinstance(emotion, Mapping) else None)
+    events = role.get('emotion_events')
+    if events is None:
+        events = [role['current_emotion']] if role.get('current_emotion') else []
+    fields = ('description_intensity', 'reason_sources', 'time_scope', 'uncertainty', 'influence_weight')
+    result['emotion_events'] = [dict({k: row[k] for k in fields if k in row}, id=f'e{i}')
+                                for i, row in enumerate(events, 1)]
     return result
 
 

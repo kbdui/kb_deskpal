@@ -161,7 +161,7 @@ def _schema(connection: sqlite3.Connection, name: str) -> int:
         required = {"memories"}
     if name == DATABASES[3] and version == 3:
         required = {"role_state", "role_receipt"}
-    if name == DATABASES[3] and version == 4:
+    if name == DATABASES[3] and version in (4, 5):
         from deskpal.companion.schema import FIELDS
         required = set(FIELDS)
     if not required <= tables:
@@ -175,9 +175,9 @@ def _schema(connection: sqlite3.Connection, name: str) -> int:
             if version >= 4:
                 from deskpal.memory.schema_v4 import validate as validate_memory_v4
                 validate_memory_v4(connection)
-        if name == DATABASES[3] and version == 4:
+        if name == DATABASES[3] and version in (4, 5):
             from deskpal.companion.schema import validate as validate_character
-            validate_character(connection)
+            validate_character(connection, version)
         if name == PLUGIN_DATABASES[0]:
             from deskpal.plugins.qq.store import validate as validate_qq
             validate_qq(connection)

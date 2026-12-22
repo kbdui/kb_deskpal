@@ -68,8 +68,7 @@ class QqInteraction:
         role = runtime.host.role_context(context, task_id)
         role_rows = [role['character_card'], *(role.get('learned_habits', [])),
                      *(role.get('user_understanding', [])), *(role.get('interaction_approach', []))]
-        if role.get('current_emotion'):
-            role_rows.append(role['current_emotion'])
+        role_rows.extend(role.get('emotion_events', []))
         if any(row.get('use_policy') == 'local_only' for row in role_rows):
             self.app._humanization.tighten_policy(task_id)
         query = '\n'.join(row['speaker_name'] + '：' + row['content'] for row in rows[-4:])

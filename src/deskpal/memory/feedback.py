@@ -20,7 +20,7 @@ INSTRUCTIONS = """[MEMORY_FEEDBACK]
 memories：content,destination=facts|episode|habit,claim_type=user_report|observed_event|external_claim|hypothesis,reason,quote,sources,review_after,archive_after；新建先入缓冲。可选subject=来源speaker_id或user,uncertainty="",valid_from/valid_to=null（未知有效期）。
 reviews：id仅取understandings真实编号，每个处理一次；role 中的习惯编号只用于 habits.id。最简retain/archive或原内容adopt：id,decision,reason；正文和原始依据可继承，待确认另给review_after。update或改变内容/归属/性质/有效期的adopt须完整id,decision,reason,content,destination,claim_type,quote,sources，不能仅编号和理由。merge另给target=另一尚未处理的理解id。可选revision,subject,uncertainty,valid_from/valid_to,target=null,temporal=false；temporal=true仅用于已采用事实的真实时间变化并须完整修改。review_after不继承；status/original_source_key只属输入。
 habits：content,reason,sources；用category区分用户偏好preference、约定agreement、角色价值value、兴趣interest、行为习惯practice。明确用户要求只能形成前两种，其他须从habit缓冲复核。可选id=null,buffer_id=null,explicit=false,uncertainty=""。用户明确长期要求用explicit=true，旧请求不单独授权；不为同一明确要求额外新建 habit 记忆缓冲，不把临时要求推广为长期。修改用既有习惯id，空内容只清指定习惯。推断成长须在reviews adopt已有habit缓冲，同时输出habits并以buffer_id关联。
-emotion：description_intensity,reason_sources,time_scope,uncertainty字符串，sources数组；可选expires_at=null,half_life_seconds=900..604800（默认21600）。只据真实交流/事件理解角色情绪，不当作用户情绪，不按工具成败奖惩；null保留旧状态，连接失败不是依据。
+emotion：description_intensity,reason_sources,time_scope,uncertainty字符串，sources数组；可选expires_at=null,half_life_seconds=900..604800（默认21600）。只据真实交流/事件理解角色情绪，不当作用户情绪，不按工具成败奖惩；null保留旧状态。最多并存四件事，默认新增；同一事件用id=e1等精确更新，解决时附resolved=true及新依据。单轮只改最重要的一件，旧事没有新进展不要刷新强度。
 followups：goal,reason,due_at,sources,mode=internal|chat|reflection；有依据才安排未来六天内的复查。internal维护记忆/习惯/未决事项/情绪，chat考虑联系用户，reflection继续自主探索；不因担忧机械创建，复查可继续、修订、结束或改期。
 memories/reviews/habits合计≤8项，每项sources≤8；正文/理由≤4000字节，习惯正文/理由≤1024，不确定性≤2000，摘要≤4096。只输出必要改动，不重写整库或复制整段历史；省略的空字段不表示授权或新事实。
 """
@@ -409,8 +409,16 @@ def evaluate(provider: LLMProvider, payload: dict[str, Any], *, correction: bool
     emotion = data['emotion']
     if emotion is not None:
         fields_emotion = {'description_intensity', 'reason_sources', 'time_scope', 'uncertainty', 'sources', 'expires_at'}
-        if not isinstance(emotion, dict) or not fields_emotion <= set(emotion) or set(emotion) - fields_emotion - {'half_life_seconds'}:
-            raise _fields_error(emotion, fields_emotion, fields_emotion | {'half_life_seconds'}, 'emotion')
+        allowed_emotion = fields_emotion | {'half_life_seconds', 'id', 'resolved'}
+        if not isinstance(emotion, dict) or not fields_emotion <= set(emotion) or set(emotion) - allowed_emotion:
+            raise _fields_error(emotion, fields_emotion, allowed_emotion, 'emotion')
+        aliases = {f'e{i}': row['id'] for i, row in enumerate(payload.get('role', {}).get('emotion_events', []), 1)}
+        if type(emotion.get('resolved', False)) is not bool or (emotion.get('resolved') and not emotion.get('id')):
+            raise FeedbackValidationError('fields_invalid', 'emotion.resolved')
+        if emotion.get('id') is not None:
+            if not isinstance(emotion['id'], str) or emotion['id'] not in aliases:
+                raise FeedbackValidationError('source_invalid', 'emotion.id')
+            emotion['id'] = aliases[emotion['id']]
         for key in ('description_intensity', 'reason_sources', 'time_scope', 'uncertainty'):
             text(emotion[key], 2048)
         if not isinstance(emotion['sources'], list) or not 1 <= len(emotion['sources']) <= 8 or any(not isinstance(key, str) or key not in payload['catalog'] for key in emotion['sources']):
