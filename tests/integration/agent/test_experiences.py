@@ -102,13 +102,20 @@ def test_background_synthesis_and_review(host):
     links = app.learning.store.refs(insight.id)
     assert len(links) == 2 and second.id in {link['id'] for link in links}
     assert app.learning.repository.get(first.id).revision == first.revision
-    model.feedback_fn = lambda data: dict(reviews=[dict(id=insight.id, decision='adopt', reason='确认自己的感受')])
+    card = app.interaction_snapshot()['character_card']
+    model.feedback_fn = lambda data: dict(reviews=[dict(id=insight.id, decision='adopt', reason='确认自己的感受')],
+        self_model=dict(basis_id=insight.id, content='我常常通过创作理解心情。', reason='对照两段经历', uncertainty='仍在尝试'))
     app.proactive.freeze_review('adopt', [dict(kind='memory', id=insight.id, revision=insight.revision)])
     app.learning.run_review('adopt')
     assert len(model.feedback[-1]['understandings'][0]['supporting_episodes']) == 2
     assert app.learning.repository.get(insight.id).status == MemoryStatus.ACCEPTED
+    snapshot = app.interaction_snapshot()
+    assert snapshot['character_card'] == card
+    assert snapshot['self_model']['version'] == 1 and len(snapshot['self_model']['source']['refs']) == 3
+    assert not snapshot['relationship']
     model.feedback_fn = lambda data: {}
     turn(app, '我可能喜欢用文字整理感受。')
+    assert '我常常通过创作理解心情' in str(model.requests[-1])
     recalled = {row['memory_id'] for row in evidence(model.requests[-1])}
     assert insight.id in recalled and second.id in recalled
     assert len({row['id'] for row in links} & recalled) == 2

@@ -666,6 +666,10 @@ class FeedbackLearning:
                        for key in habit['sources']):
                 raise ValueError('Habit requires actual evidence')
             role_habits.append(habit)
+        from .identity_learning import changes as identity_changes
+        profile = identity_changes(result, payload, items)
+        if profile:
+            role_habits.append(profile)
         used: set[str] = set()
         with self.app._privacy.publication(context.privacy_epoch), self.repository.batch():
             guard()
@@ -742,7 +746,8 @@ class FeedbackLearning:
                 self.store.record(identity, item.id, decision, draft.content, draft.reason, draft.uncertainty)
                 items[item.id] = item
             for habit in role_habits:
-                self.store.record(identity, habit['buffer_id'], 'habit', habit['content'], habit['reason'], habit['uncertainty'])
+                self.store.record(identity, habit['buffer_id'], 'self_model' if habit is profile else 'habit',
+                                  habit['content'], habit['reason'], habit['uncertainty'])
             emotion = result['emotion']
             if emotion is not None:
                 if not any(catalog[key]['origin'] != 'assistant_output' and catalog[key].get('available', True)
@@ -779,6 +784,10 @@ class FeedbackLearning:
             if role_habits or emotion is not None or followups or attention_changes or changed:
                 for habit in role_habits:
                     habit['host_refs'] = committed(self._references(habit, catalog))
+                if profile:
+                    profile['host_refs'].extend(dict(kind='memory', id=item.id, revision=item.revision)
+                        for item in self.experiences.supporting(self.store.refs(profile['buffer_id']),
+                            self.app.proactive.clock())[:6])
                 if emotion is not None:
                     emotion['host_refs'] = committed(self._references(emotion, catalog))
                 role_sources = [key for habit in role_habits for key in habit['sources']]

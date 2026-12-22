@@ -16,6 +16,7 @@ from .errors import (CompanionClosedError as CompanionClosedError, CompanionErro
                      CompanionRevisionConflict as CompanionRevisionConflict,
                      CompanionStorageError as CompanionStorageError,
                      CompanionValidationError as CompanionValidationError)
+from .identity import CATEGORIES, RELATIONAL, category, grouped
 from .repository import RoleRepository, encode, initial
 
 LAYERS = ("user_understanding", "interaction_approach")
@@ -76,6 +77,9 @@ class CompanionRuntime:
                         or (row.get("expires_at") is not None and
                             (type(row["expires_at"]) not in (int, float) or not 0 <= row["expires_at"] <= 1e12))):
                     raise CompanionStorageError("companion_state_invalid")
+        if (any(category(row) not in CATEGORIES for row in value['habits'])
+                or sum(category(row) == 'self_model' for row in value['habits']) > 1):
+            raise CompanionStorageError('companion_state_invalid')
         emotion = value["emotion"]
         if emotion is not None:
             if not isinstance(emotion, dict) or set(emotion) != {"description_intensity", "reason_sources", "time_scope", "uncertainty", "source", "expires_at", "use_policy"}:
@@ -104,7 +108,7 @@ class CompanionRuntime:
                     "current_emotion": deepcopy(value["emotion"]),
                     "user_understanding": deepcopy(value["user_understanding"]),
                     "interaction_approach": deepcopy(value["interaction_approach"]),
-                    "learning_status": "model_feedback"}
+                    **grouped(deepcopy(value["habits"])), "learning_status": "model_feedback"}
 
     def context(self, conversation_id: str, conversation_epoch: int, task_id: str, *,
                 allow_restricted: bool = False) -> dict[str, Any]:
@@ -324,10 +328,17 @@ class CompanionRuntime:
                 old = next((row for row in state['habits'] if row['id'] == identity), None)
                 if identity is not None and old is None:
                     raise CompanionRevisionConflict('Habit no longer exists')
+                kind = habit.get('category') or (category(old) if old else
+                    'preference' if habit['explicit'] else 'legacy')
+                if (kind not in CATEGORIES or (habit['explicit'] and kind not in RELATIONAL)
+                        or (old and category(old) not in ('legacy', kind))
+                        or (old and old['use_policy'] == 'local_only' and use_policy != 'local_only')):
+                    raise CompanionValidationError('companion_habit_category_invalid')
                 if old is not None:
                     state['habits'].remove(old)
                 if habit['content']:
-                    state['habits'].append(dict(id=identity or uuid4().hex,
+                    state['habits'].append(dict(id=identity or uuid4().hex, category=kind,
+                        version=(old or {}).get('version', 0) + 1,
                         content=_text(habit['content'], 1024), reason=_text(habit['reason'], 1024),
                         nature='explicit' if habit['explicit'] else 'inferred', scope='persistent',
                         created_at=self._clock(), expires_at=None, use_policy=use_policy,

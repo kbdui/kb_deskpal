@@ -30,6 +30,18 @@ def role_view(role: Mapping[str, Any]) -> dict[str, Any]:
     for layer, prefix in (('learned_habits', 'h'), ('user_understanding', 'u'), ('interaction_approach', 'a')):
         result[layer] = [{**{k: row[k] for k in ('content', 'reason', 'nature', 'scope', 'uncertainty') if row.get(k)},
                           'id': f'{prefix}{index + 1}'} for index, row in enumerate(role.get(layer, []))]
+    from deskpal.companion.identity import category, PERSONAL, RELATIONAL
+    legacy = []
+    for row, view in zip(role.get('learned_habits', []), result['learned_habits']):
+        kind = category(row)
+        if kind == 'self_model':
+            result['self_model'] = {k: v for k, v in view.items() if k in ('content', 'uncertainty')}
+        elif kind in PERSONAL | RELATIONAL:
+            group = 'personal_traits' if kind in PERSONAL else 'relationship'
+            result.setdefault(group, []).append(dict(view, category=kind))
+        else:
+            legacy.append(view)
+    result['learned_habits'] = legacy
     emotion = role.get('current_emotion')
     result['current_emotion'] = ({k: emotion[k] for k in (
         'description_intensity', 'reason_sources', 'time_scope', 'uncertainty', 'influence_weight') if k in emotion}
@@ -46,7 +58,9 @@ def role_aliases(role: Mapping[str, Any]) -> dict[str, str]:
 def feedback_role_view(role: Mapping[str, Any]) -> dict[str, Any]:
     """明确长期约定省略形成理由；推断与当前处境仍保留解释背景。"""
     result = role_view(role)
-    for layer in ('learned_habits', 'user_understanding', 'interaction_approach'):
+    for layer in ('learned_habits', 'user_understanding', 'interaction_approach', 'relationship'):
+        if layer not in result:
+            continue
         result[layer] = [{key: value for key, value in row.items() if not
                          (key == 'reason' and row.get('nature') == 'explicit' and row.get('scope') == 'persistent')}
                          for row in result[layer]]

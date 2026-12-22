@@ -145,6 +145,10 @@ def build_input(learning: "FeedbackLearning", task_id: str, request: str, respon
         if item.draft.predicate == 'experience_synthesis':
             supporting = learning.experiences.supporting(original_refs, now)[:6]
             understandings[-1]['supporting_episodes'] = [s.draft.content for s in supporting]
+            understandings[-1]['profile_eligible'] = (
+                item.status.value == 'candidate' and len(supporting) >= 2
+                and any(s.source.origin in ('user_message', 'user_confirmation', 'tool_result', 'plugin_experience')
+                        for s in supporting))
             refs.extend(dict(kind='memory', id=s.id, revision=s.revision) for s in supporting)
     previous = learning.app._conversation_repository.context_summary(context.conversation_id, context.conversation_epoch,
         allow_restricted=learning.app._interaction.allow_restricted) if not context.conversation_id.startswith('single:') else None
